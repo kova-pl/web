@@ -2,7 +2,7 @@
 """End-to-end live concurrent HTTP & graceful shutdown verification for `kova-pl/web`.
 
 Compiles and executes:
-1. `kova-web` package checks & pure-Kova unit test suite (`tests/web_unit_test.kova`)
+1. `kova-web` package checks & pure-Kova unit test suite (`tests/unit/tests/web_test.kova`)
 2. `examples/tasks_api/` showcase REST API built on `kova-web`
 3. Live HTTP verification against the running `tasks_api` binary:
    - Route groups (`/api/v1`), `:id` & `{id}` path parameters, query parameters
