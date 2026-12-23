@@ -191,3 +191,56 @@ python3 tests/verify_web_e2e.py
 # Requires openssl for temporary test certificates
 python3 tests/verify_web_protocols.py
 ```
+
+## Security, contracts and in-process testing
+
+See [the executable examples](tests/unit/tests/prod_security_openapi_test.kova) for the imports, key setup and complete tests.
+
+### Middleware configuration
+
+Register `SecurityHeaders.new()` before guards to cover rejected requests. Use `SecurityHeaders { csp: "...", hsts: "" }.middleware()` to override the default policy or omit a header. Existing handler headers take precedence.
+
+- `JwtAuth.new(keys, issuer, audience)` verifies EdDSA bearer tokens. Supply `Jwks { keys: [...] }` with unique `kid` values and Ed25519 public keys encoded as unpadded base64url in `Jwk.x`. Keep the backing slice alive while serving. Use `jwt_sign(kid, seed, claims_json)` with a 32-byte seed. The verifier requires integer `exp`, matching `iss` and matching string or array `aud`. It checks `nbf` and `iat` when present. Read the verified JSON from `ctx.state("jwt_claims")`. The accepted JOSE header fields are `alg`, `kid` and optional `typ: JWT`.
+- `SessionMiddleware.new(store)` loads `ctx.state("session")` from a signed cookie. Create the store with `SessionStore.new(secret, ttl_seconds)` and an independent random secret of at least 32 bytes. Issue a cookie with `store.save(ctx, response, value)`. Contents are readable. Keep secrets out of the payload. Clearing the browser cookie with `store.cookie.clear(response)` leaves previously issued copies valid until expiry. Check server-side state when immediate revocation is required.
+- `CsrfGuard.new()` compares the `csrf` cookie against `X-CSRF-Token` or a URL-encoded `_csrf` field. Issue an unpredictable token and supply it to the client. The form fallback reads at most 64 KiB. GET, HEAD and OPTIONS bypass this check.
+- `RealIp.from_header("10.0.0.0/8,127.0.0.1", "X-Forwarded-For")` reads only the configured header behind a trusted peer. Use `RealIp.new(trusted)` for automatic selection only when the edge sanitizes all three supported headers. Read `ctx.state("real_ip")` for the resolved client and `ctx.peer_ip` for the transport peer.
+
+### Contract registration
+
+Call `describe` immediately after each route during single-threaded setup. Tags are comma-separated. Request and response schemas refer to component names. Supply trusted JSON objects for `schemas`, `security_schemes` and custom `responses`. Custom responses replace the default 200 response. The built-in security scheme is named `bearerAuth`.
+
+```kova
+let _ = router.get("/items/:id", handler).describe(RouteMeta {
+    summary: "Read item", operation_id: "readItem", tags: "items",
+    response_schema: "Item", security: "bearerAuth",
+})
+let info = OpenApiInfo {
+    title: "Items", version: "1",
+    schemas: "{\"Item\":" + json_schema[Item]() + "}",
+}
+let _ = router.serve_openapi("/openapi.json", info)
+```
+
+Register the document last to capture a snapshot. Use `router.openapi_json(info)` for direct generation. The schema helper maps scalar types, optional fields, array lengths and common `@validate` constraints. Supply explicit component JSON for nested object properties and array element schemas.
+
+### Deterministic requests
+
+```kova
+let clock = VirtualClock.new(100)
+defer clock.destroy()
+let app = TestApp.new(router).with_clock(clock)
+let req = app.get("/items/42").header("Authorization", "Bearer " + token)
+let before = req.send()
+clock.advance(Duration.from_secs(60))
+let after = req.send()
+```
+
+The shared clock advances both request deadlines and Unix time. Advance it inside a handler to exercise timeout boundaries. For a frozen snapshot, bind the instant during client construction and dispatch after the scope returns.
+
+```kova
+let slot = VirtualClock.slot()
+let frozen = slot.with(clock.timestamp_ns(), || { return TestApp.new(router) })
+let result = frozen.get("/items/42").send()
+```
+
+TestApp borrows the router and dispatches through `handle_ctx`. Use `.peer(ip)` to simulate transport metadata, `.bytes(buffer)` for a borrowed `Bytes` payload and `.json(body)` for JSON text. Decode the response with `result.json[MyDto]()` for a `JsonBody` type.
