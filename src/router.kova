@@ -397,21 +397,25 @@ impl Router {
     /// Dispatches a pre-built `Ctx` (useful for in-process unit testing).
     @io
     pub fn handle_ctx(self, ctx: Ctx) -> Response {
+        return self.dispatch(ctx, None)
+    }
+
+    fn dispatch(self, ctx: Ctx, leases: StreamLeases) -> Response {
         let global_len = self.global_mw_len()
         let router_copy = self
         let terminal: Handler = |req_ctx: Ctx| -> Response {
-            return router_copy.dispatch_matched(req_ctx)
+            return router_copy.dispatch_matched(req_ctx, leases)
         }
         if global_len == 0 {
-            return self.dispatch_matched(ctx)
+            return self.dispatch_matched(ctx, leases)
         }
         let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
             return router_copy.global_mw_at(idx)
         }
-        return run_indexed_pipeline(global_len, fetch, Endpoint.Plain(terminal), ctx)
+        return run_pipeline(global_len, fetch, Endpoint.Plain(terminal), ctx, leases)
     }
 
-    fn dispatch_matched(self, ctx: Ctx) -> Response {
+    fn dispatch_matched(self, ctx: Ctx, leases: StreamLeases) -> Response {
         let lookup = self.lookup(ctx.method_kind(), ctx.path())
 
         if lookup.matched_index < 0 {
@@ -436,7 +440,7 @@ impl Router {
         let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
             return router_copy.group_mw_at(start + idx)
         }
-        return run_indexed_pipeline(entry.mw_len, fetch, entry.handler, routed_ctx)
+        return run_pipeline(entry.mw_len, fetch, entry.handler, routed_ctx, leases)
     }
 
     fn append_group_middleware(self, prev_start: i64, prev_len: i64, mw: Middleware) -> (i64, i64) {

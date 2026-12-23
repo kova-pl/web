@@ -14,7 +14,8 @@ import security
 
 import std.fmt.{fmt_i64}
 import std.rand.{Csprng}
-import std.sync.{PermitPool}
+import std.sync.{PermitPool, PermitLease}
+import std.collections.{Vec}
 import std.task.{monotonic_now_ns}
 import std.text.{byte_len, parse_i64}
 import std.time.{Duration, Instant}
@@ -75,8 +76,13 @@ impl Endpoint {
     }
 }
 
+// Borrowed only during dispatch. The server owns and drops the leases
+// even if outer middleware replaces the response or stream setup fails.
+type StreamLeases = Option[*mut Vec[PermitLease]]
+
 /// Continuation handle passed to each middleware to invoke the remainder of the pipeline.
 pub struct Next {
+    leases: StreamLeases,
     fetch: fn(i64) -> Middleware,
     count: i64,
     index: i64,
@@ -90,6 +96,7 @@ impl Next {
         if self.index < self.count {
             let mw = (self.fetch)(self.index)
             let remaining = Next {
+                leases: self.leases,
                 fetch: self.fetch,
                 count: self.count,
                 index: self.index + 1,
@@ -104,7 +111,12 @@ impl Next {
 /// Executes an indexed middleware chain around a terminal `Handler`.
 @io
 pub fn run_indexed_pipeline(count: i64, fetch: fn(i64) -> Middleware, terminal: Endpoint, ctx: Ctx) -> Response {
+    return run_pipeline(count, fetch, terminal, ctx, None)
+}
+
+fn run_pipeline(count: i64, fetch: fn(i64) -> Middleware, terminal: Endpoint, ctx: Ctx, leases: StreamLeases) -> Response {
     let entry = Next {
+        leases: leases,
         fetch: fetch,
         count: count,
         index: 0,
@@ -402,8 +414,15 @@ impl ConcurrencyLimiter {
                 "server concurrency limit exceeded"
             )).with_header("Retry-After", "1")
         }
-        defer lease.drop()
-        return next.run(ctx)
+        let resp = next.run(ctx)
+        if resp.stream.is_some() {
+            if let Some(leases) = next.leases {
+                unsafe { (*leases).push(move lease) }
+                return resp
+            }
+        }
+        lease.drop()
+        return resp
     }
 
     @io

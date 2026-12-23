@@ -4,6 +4,8 @@
 package web
 
 import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.sync.{PermitLease}
 import std.bytes.bytesize.{ByteSize}
 import std.http.types.{HttpErr, HttpLimits, HttpRequest, HttpTimeouts}
 import std.http.wire.{HttpKeepAliveConn}
@@ -66,6 +68,9 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
         }
         let Some(mut request) = next else { return }
         let upload = media_type(header_value(request.headers, "content-type") ?? "") == "multipart/form-data"
+        let mut leases = Vec[PermitLease].new()
+        defer leases.drop()
+        let held = Some(unsafe { builtin.ptr_cast[*mut Vec[PermitLease]](&leases) })
         let resp = if upload {
             let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
                 .with_alpn(alpn).with_upload(request.body, max_body_bytes)
@@ -73,7 +78,7 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
             if ctx.body_len() > max_body_bytes {
                 Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
             } else {
-                app.handle_ctx(ctx)
+                app.dispatch(ctx, held)
             }
         } else {
             let mut body = Bytes.new()
@@ -89,7 +94,7 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
             }
             let owned = HttpRequest { method: request.method, path: request.path, query: request.query,
                 headers: request.headers, body: move body, peer: request.peer }
-            app.handle_ctx(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn))
+            app.dispatch(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn), held)
         }
 
         if let Some(action) = resp.stream {

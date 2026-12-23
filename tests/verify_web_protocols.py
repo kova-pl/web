@@ -72,8 +72,10 @@ def plain(port, compressed):
         with sock.makefile("rb") as stream:
             assert stream.readline() == b"HTTP/1.1 101 Switching Protocols\r\n"
             assert http.client.parse_headers(stream)["Sec-WebSocket-Accept"] == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+            assert request(port, "/events")[0] == 503
             sock.sendall(bytes([129, 130, 1, 2, 3, 4, 105, 107]))
             assert stream.read(4) == b"\x81\x02hi"
+    assert request(port, "/events")[0] == 200
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
         chunks = iter([b'--x\r\nContent-Disposition: form-data; name="file"\r\n\r\n',
                        b'\xff' * 65537, b'\r\n-', b'-x--\r\n'])
