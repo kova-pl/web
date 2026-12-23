@@ -116,5 +116,5 @@ fn accept_secure(peer: i64, config: SharedTlsServerConfig, h2: Option[H2Handler]
         conn.close()
         return
     }
-    serve_connection(move conn, app, timeouts, max_body, keep_alive, selected)
+    serve_connection(move conn, app, limits, timeouts, max_body, keep_alive, selected)
 }

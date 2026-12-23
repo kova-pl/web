@@ -52,6 +52,11 @@ def request(port, path, **headers):
 
 def plain(port, compressed):
     assert request(port, "/")[2] == b"none"
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+        conn.request("GET", "/assets/big.bin")
+        assert conn.getresponse().read() == b"\x00\xff" * 50000
+        conn.request("GET", "/")
+        assert conn.getresponse().read() == b"none"
     assert request(port, "/assets/escape")[0] == 404
     assert request(port, "/assets/", **{"Accept-Encoding": "gzip"})[2] == compressed
     assert request(port, "/assets/", Range="bytes=1-3")[2] == b"bcd"
@@ -115,6 +120,7 @@ def main():
         compressed = gzip.compress(data, mtime=42)
         (assets / "index.html").write_bytes(data)
         (assets / "index.html.gz").write_bytes(compressed)
+        (assets / "big.bin").write_bytes(b"\x00\xff" * 50000)
         (assets / "escape").symlink_to(binary)
         with server(binary) as port:
             plain(port, compressed)
