@@ -90,6 +90,10 @@ fn accept_secure(peer: i64, config: SharedTlsServerConfig, h2: Option[H2Handler]
     limits: HttpLimits, app: Router, timeouts: HttpTimeouts,
     max_body: i64, keep_alive: bool) -> void {
     let stream = TcpStream.__from_fd_value(unsafe { keel_http_peer_fd(peer) })
+    let remote = stream.peer_addr() catch {
+        unsafe { keel_http_peer_close(peer) }
+        return
+    }
     let timeout = timeouts.read_header_ns
     let deadline = if timeout == 0 { Deadline.none() } else {
         Deadline.after(Duration.from_ns(builtin.lossy_to[i64](timeout)))
@@ -107,7 +111,7 @@ fn accept_secure(peer: i64, config: SharedTlsServerConfig, h2: Option[H2Handler]
     if handle == 0 { return }
     let raw = ManagedConnection {
         socket: ManagedSocket { handle: handle, limits: limits, managed: true, plain_fd: -1 },
-        peer: None,
+        peer: Some(remote),
     }
     let p = unsafe { builtin.ptr_cast[*mut HttpKeepAliveConn](&raw) }
     let conn = unsafe { *p }

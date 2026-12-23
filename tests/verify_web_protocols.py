@@ -101,6 +101,8 @@ def secure(port, cert, key):
     with contextlib.closing(http.client.HTTPSConnection("localhost", port, context=context, timeout=5)) as conn:
         conn.request("GET", "/")
         assert conn.getresponse().read() == b"http/1.1"
+        conn.request("GET", "/peer")
+        assert conn.getresponse().read() == b"127.0.0.1"
     context.set_alpn_protocols(["http/1.1", "h2"])
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         with context.wrap_socket(raw, server_hostname="localhost") as tls:

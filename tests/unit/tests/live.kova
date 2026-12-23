@@ -16,6 +16,7 @@ fn main() -> i64 {
     let _ = app.get("/", |ctx: Ctx| -> Response {
         return Response.ok_text(ctx.alpn() ?? "none")
     })
+    let _ = app.get("/peer", |ctx: Ctx| -> Response { return Response.ok_text(ctx.peer_ip) })
     let _ = app.post("/", upload)
     let _ = app.static_files("/assets", StaticConfig { root: "assets", dynamic: true })
     let _ = app.ws("/chat", |_ctx: Ctx, mut socket: WsConn| -> void {
