@@ -139,6 +139,22 @@ fn test_contract() {
     assert_msg(TestApp.new(r).get("/openapi.json").send().body == doc, "snapshot")
 }
 
+@test("OpenAPI retains wildcard and single-segment GET operations at the same depth")
+fn test_contract_wildcard_overlap() {
+    let r = Router.new()
+    defer r.destroy()
+    let _ = r.get("/files/*rest", |c: Ctx| -> Response { return Response.ok_text("tree") })
+        .describe(RouteMeta { operation_id: "getTree" })
+    let _ = r.get("/files/:id", |c: Ctx| -> Response { return Response.ok_text("file") })
+        .describe(RouteMeta { operation_id: "getFile" })
+    let app = TestApp.new(r)
+    assert_msg(app.get("/files/a").send().body == "file", "single segment")
+    assert_msg(app.get("/files/a/b").send().body == "tree", "nested path")
+    let doc = r.openapi_json(OpenApiInfo { title: "Files", version: "1" })
+    assert_msg(contains(doc, "/files/{rest}") && contains(doc, "\"operationId\":\"getTree\""), "wildcard")
+    assert_msg(contains(doc, "/files/{id}") && contains(doc, "\"operationId\":\"getFile\""), "parameter")
+}
+
 pub struct ContractItem {
     @validate(min_len: 3, max_len: 12)
     pub name: String,
