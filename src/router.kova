@@ -3,6 +3,8 @@
 
 package web
 
+import streams
+
 import std.collections.{Vec}
 import std.http.types.{HttpMethod, HttpRequest}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
@@ -198,6 +200,14 @@ impl Router {
             }
         }
         return Router { base: base, addr: addr }
+    }
+
+    pub fn ws(self, path: String, handler: WsHandler) -> Router {
+        return self.endpoint(HttpMethod.Get, path, Endpoint.WebSocket(handler))
+    }
+
+    pub fn sse(self, path: String, handler: SseHandler) -> Router {
+        return self.endpoint(HttpMethod.Get, path, Endpoint.Events(handler))
     }
 
     pub fn static_files(self, prefix: String, config: StaticConfig) -> Router {

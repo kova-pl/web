@@ -7,12 +7,13 @@ package web_unit_test
 import std.collections.{Vec}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.sync.{Mutex}
+import std.http.sse.{SseStream, SseEvent}
 import std.text.{byte_len, contains}
 import std.time.{Duration}
 import std.tls.{TlsStream}
 import std.validate.{validate, Validate, ValidationErrors}
 import web.{
-    MultipartLimits, MultipartError, StaticConfig,
+    MultipartLimits, MultipartError, StaticConfig, WsConn,
     AccessLog, AccessLogEntry, BodyLimit, ConcurrencyLimiter, Cors, Ctx, JsonBody, Next,
     Recovery, RequestId, Response, RouteParams, Router, Timeout, TlsConfig, WebError,
 }
@@ -542,4 +543,25 @@ fn test_static_files() {
     assert_msg(br.header("content-encoding") == Some("br"), "brotli")
     let zstd = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: zstd, br, gzip", ""))
     assert_msg(zstd.header("content-encoding") == Some("zstd"), "zstd")
+}
+
+@test("WS and SSE select GET handlers through normal routing and validate upgrades")
+fn test_stream_routes() {
+    let app = Router.new()
+    defer app.destroy()
+    let _ = app.ws("/chat", |_ctx: Ctx, mut socket: WsConn| -> void {
+        socket.send_text("hello") catch {}
+    })
+    let _ = app.sse("/events", |_ctx: Ctx, mut stream: SseStream| -> void {
+        stream.push(SseEvent.named("update", "hello")) catch {}
+    })
+    let bad = app.handle_ctx(Ctx.test_request("GET", "/chat", "", "", ""))
+    assert_msg(bad.status == 400, "ordinary GET refused")
+    let headers = "Upgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    let ws = app.handle_ctx(Ctx.test_request("GET", "/chat", "", headers, ""))
+    assert_msg(ws.status == 101 && ws.header("sec-websocket-accept") == Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "RFC handshake")
+    let sse = app.handle_ctx(Ctx.test_request("GET", "/events", "", "", ""))
+    assert_msg(sse.status == 200 && sse.content_type == "text/event-stream", "event stream")
+    let post = app.handle_ctx(Ctx.test_request("POST", "/events", "", "", ""))
+    assert_msg(post.status == 405, "method")
 }

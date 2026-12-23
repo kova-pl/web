@@ -1,0 +1,125 @@
+//! Streaming GET endpoints run after middleware has accepted the response.
+package web
+
+import std.bytes.{Bytes}
+import std.http.types.{HttpErr}
+import std.http.wire.{HttpKeepAliveConn}
+import std.http.ws.{WsFrame, ws_accept_key, ws_encode_frame}
+import std.http.ws_decode.{ws_decode_frame}
+import std.http.sse.{SseStream}
+import std.io.{read_append, write_buffer}
+import std.text.{split, trim, to_lower}
+import context
+
+pub type WsHandler = fn(Ctx, WsConn) -> void
+pub type SseHandler = fn(Ctx, SseStream) -> void
+
+pub enum StreamAction {
+    WebSocket(Ctx, WsHandler),
+    Events(Ctx, SseHandler),
+}
+
+pub struct WsConn {
+    wire: HttpKeepAliveConn,
+    limit: i64,
+}
+
+fn fill_frame(mut wire: HttpKeepAliveConn, mut buf: Bytes, size: i64) -> Result[void, HttpErr] {
+    while buf.len() < size {
+        let count = read_append(mut wire, mut buf, size - buf.len()) catch { return Err(HttpErr.Incomplete) }
+        if count == 0 { return Err(HttpErr.Incomplete) }
+    }
+    return Ok(void)
+}
+
+impl WsConn {
+    /// Read exactly one masked client frame, bounding allocation before reading its payload.
+    pub fn read_frame(mut self) -> Result[WsFrame, HttpErr] {
+        let mut buf = Bytes.new()
+        defer buf.drop()
+        fill_frame(mut self.wire, mut buf, 2)?
+        let flags = buf.at(1) ?? 0
+        if (flags & 128) == 0 { return Err(HttpErr.Malformed) }
+        let short = builtin.to[i64](flags & 127)
+        let ext = if short == 127 { 8 } else if short == 126 { 2 } else { 0 }
+        fill_frame(mut self.wire, mut buf, 6 + ext)?
+        let mut size = short
+        if ext > 0 {
+            size = 0
+            let mut i = 0
+            while i < ext {
+                if size > 36028797018963967 { return Err(HttpErr.MessageTooLarge) }
+                size = size * 256 + builtin.to[i64](buf.at(2 + i) ?? 0)
+                i += 1
+            }
+        }
+        if size > self.limit || size > 9223372036854775793 { return Err(HttpErr.MessageTooLarge) }
+        fill_frame(mut self.wire, mut buf, 6 + ext + size)?
+        let decoded = ws_decode_frame(mut buf, 0) catch { return Err(HttpErr.Malformed) }
+        return Ok(move decoded.frame)
+    }
+
+    pub fn write_frame(mut self, move frame: WsFrame) -> Result[void, HttpErr] {
+        let mut outbound = move frame
+        outbound.masked = false
+        let mut bytes = ws_encode_frame(mut outbound) catch { return Err(HttpErr.Malformed) }
+        defer bytes.drop()
+        write_buffer(mut self.wire, mut bytes) catch { return Err(HttpErr.Incomplete) }
+        return Ok(void)
+    }
+
+    pub fn send_text(mut self, text: String) -> Result[void, HttpErr] {
+        let frame = WsFrame.text(text) catch { return Err(HttpErr.Malformed) }
+        return self.write_frame(move frame)
+    }
+}
+
+fn includes_token(value: String, token: String) -> bool {
+    let mut items = split(to_lower(value), ",")
+    while let Some(item) = items.next() {
+        if trim(item.value) == token { return true }
+    }
+    return false
+}
+
+fn upgrade(ctx: Ctx, handler: WsHandler) -> Response {
+    if !includes_token(ctx.header("connection") ?? "", "upgrade") ||
+        !includes_token(ctx.header("upgrade") ?? "", "websocket") || ctx.body_len() != 0 {
+        return Response.text(400, "WebSocket upgrade required")
+    }
+    if ctx.header("sec-websocket-version") != Some("13") {
+        return Response.text(426, "Unsupported WebSocket version").with_header("Sec-WebSocket-Version", "13")
+    }
+    let key = ws_accept_key(ctx.header("sec-websocket-key") ?? "") catch {
+        return Response.text(400, "Invalid WebSocket key")
+    }
+    return Response { status: 101, content_type: "", body: "",
+        headers: "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+        stream: Some(StreamAction.WebSocket(ctx, handler)),
+    }.with_header("Sec-WebSocket-Accept", key)
+}
+
+fn events(ctx: Ctx, handler: SseHandler) -> Response {
+    return Response { status: 200, content_type: "text/event-stream", headers: "", body: "",
+        stream: Some(StreamAction.Events(ctx, handler)),
+    }.with_header("Cache-Control", "no-cache")
+}
+
+fn serve_stream(move conn: HttpKeepAliveConn, action: StreamAction, resp: Response, limit: i64) -> void {
+    let mut wire = move conn
+    match action {
+        StreamAction.WebSocket(ctx, handler) => {
+            if resp.status != 101 { return }
+            let mut head = Bytes.from_str("HTTP/1.1 101 Switching Protocols\r\n" + resp.headers + "\r\n") catch { return }
+            defer head.drop()
+            write_buffer(mut wire, mut head) catch { return }
+            let mut socket = WsConn { wire: move wire, limit: limit }
+            handler(ctx, socket)
+        },
+        StreamAction.Events(ctx, handler) => {
+            let mut stream = SseStream.open(mut wire, false) catch { return }
+            handler(ctx, stream)
+            stream.finish() catch {}
+        },
+    }
+}

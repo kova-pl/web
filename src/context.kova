@@ -5,6 +5,8 @@
 
 package web
 
+import streams
+
 import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 import std.http.wire.{HttpBodyReader}
@@ -164,6 +166,7 @@ pub struct Response {
     pub content_type: String,
     pub headers: String,
     pub body: String,
+    pub stream: Option[StreamAction] = None,
     binary: Option[ByteString] = None,
 }
 
@@ -286,6 +289,7 @@ impl Response {
             headers: self.headers + name + ": " + value + "\r\n",
             body: self.body,
             binary: self.binary,
+            stream: self.stream,
         }
     }
 

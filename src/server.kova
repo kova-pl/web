@@ -3,6 +3,8 @@
 
 package web
 
+import streams
+
 import std.http.types.{HttpErr, HttpLimits, HttpTimeouts}
 import std.http.wire.{HttpKeepAliveConn}
 import std.net.{TcpListener}
@@ -48,7 +50,6 @@ pub struct WebServer {
 
 fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTimeouts,
     max_body_bytes: i64, keep_alive: bool, alpn: String) -> void {
-    defer conn.close()
     conn.set_timeouts(timeouts)
     while true {
         let readable = conn.wait_readable() catch { return }
@@ -94,6 +95,10 @@ fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTim
             app.handle_ctx(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn))
         }
 
+        if let Some(action) = resp.stream {
+            serve_stream(move conn, action, resp, max_body_bytes)
+            return
+        }
         // A multipart handler can return before draining its input.
         let reuse = keep_alive && !upload
         let mut wire_resp = resp.into_http_response()

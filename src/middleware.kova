@@ -9,6 +9,8 @@
 
 package web
 
+import streams
+
 import std.fmt.{fmt_i64}
 import std.rand.{Csprng}
 import std.sync.{PermitPool}
@@ -48,12 +50,16 @@ pub fn middleware_fn(mw: CustomMiddleware) -> Middleware {
 pub enum Endpoint {
     Plain(Handler),
     Files(StaticFiles),
+    WebSocket(WsHandler),
+    Events(SseHandler),
     Fallible(TryHandler),
 }
 
 impl Endpoint {
     fn run(self, ctx: Ctx) -> Response {
         return match self {
+            Endpoint.WebSocket(handler) => upgrade(ctx, handler),
+            Endpoint.Events(handler) => events(ctx, handler),
             Endpoint.Files(files) => files.serve(ctx, ctx.param("asset") ?? ""),
             Endpoint.Plain(handler) => handler(ctx),
             Endpoint.Fallible(handler) => handler(ctx) catch err { Response.error(err) },
