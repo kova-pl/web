@@ -2,6 +2,7 @@ package web_unit_test
 
 import std.time.{Duration}
 import std.text.{contains, replace_all}
+import std.fmt.{fmt_i64}
 import std.bytes.{Bytes}
 import std.json.{JsonCursor}
 import std.validate.{validate}
@@ -140,4 +141,23 @@ fn test_schema() {
         "\"format\":\"email\"", "\"enum\":[\"new\",\"used\"]", "\"type\":\"boolean\"",
         "\"required\":[\"name\",\"count\",\"state\",\"active\"]"]
     for part in parts { assert_msg(contains(schema, part), part) }
+}
+
+@test("Nested Local.with clock snapshots restore outer time and remain isolated")
+fn test_scoped_clock() {
+    let r = Router.new()
+    defer r.destroy()
+    let _ = r.get("/", |c: Ctx| -> Response { return Response.ok_text(fmt_i64(c.unix_seconds())) })
+    let clock = VirtualClock.new(123)
+    defer clock.destroy()
+    let slot = VirtualClock.slot()
+    let app = slot.with(clock.timestamp_ns(), || {
+        let _ = slot.with(124000000000, || { return TestApp.new(r) })
+        return TestApp.new(r)
+    })
+    clock.advance(Duration.from_secs(2))
+    assert_msg(app.with_clock(clock).get("/").send().body == "125", "explicit clock takes priority")
+    let n = app.get("/").send().body
+    assert_msg(n == "123", n)
+    assert_msg(slot.get() == None, "restored")
 }

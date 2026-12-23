@@ -17,7 +17,7 @@ import std.json.{JsonBuilder, JsonDecodeErr}
 import std.fmt.{fmt_i64}
 import std.http.types.{HttpMethod, HttpRequest, HttpResponse}
 import std.http.server.{header_value, parse_cookie}
-import std.task.{monotonic_now_ns}
+import std.task.{Local, monotonic_now_ns}
 import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_bool, parse_i64, starts_with, trim}
 import std.validate.{Validate, ValidationErrors}
 
@@ -542,6 +542,7 @@ impl StateBag {
 pub struct Ctx {
     pub peer_ip: String = "",
     clock: Option[VirtualClock] = None,
+    scoped_time: Option[i64] = None,
     incoming: Option[HttpBodyReader] = None,
     upload_limit: i64 = -1,
     negotiated: String = "",
@@ -574,7 +575,14 @@ impl VirtualClock {
     pub fn advance(self, duration: Duration) -> void {
         let delta = duration.as_ns()
         assert_msg(delta >= 0, "clock cannot go backwards")
-        self.ticks.set(self.ticks.get().saturating_add(delta))
+        let _ = self.ticks.update(|t: i64| -> i64 { return t.saturating_add(delta) })
+    }
+
+    /// Bind a frozen Unix timestamp with slot.with(ns, || { return TestApp.new(router) }).
+    pub fn slot() -> Local[i64] { return Local[i64].named("web.test.clock.ns") }
+
+    pub fn timestamp_ns(self) -> i64 {
+        return self.epoch.saturating_mul(1000000000).saturating_add(self.ticks.get())
     }
 
     pub fn destroy(self) -> void { self.ticks.destroy() }
@@ -587,13 +595,21 @@ impl Ctx {
         return self
     }
 
+    fn with_scoped_time(mut self, ns: i64) -> Ctx {
+        self.scoped_time = Some(ns)
+        self.started_ns = ns
+        return self
+    }
+
     pub fn now_ns(self) -> i64 {
         if let Some(clock) = self.clock { return clock.ticks.get() }
+        if let Some(start) = self.scoped_time { return start }
         return monotonic_now_ns()
     }
 
     pub fn unix_seconds(self) -> i64 {
-        if let Some(clock) = self.clock { return clock.epoch + clock.ticks.get() / 1000000000 }
+        if let Some(clock) = self.clock { return clock.epoch.saturating_add(clock.ticks.get() / 1000000000) }
+        if self.scoped_time != None { return self.now_ns() / 1000000000 }
         return unix_now_secs()
     }
 

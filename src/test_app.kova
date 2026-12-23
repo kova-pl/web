@@ -11,11 +11,12 @@ import context
 pub struct TestApp {
     router: Router,
     clock: Option[VirtualClock] = None,
+    scoped_time: Option[i64] = None,
 }
 
 impl TestApp {
     pub fn new(router: Router) -> TestApp {
-        return TestApp { router: router }
+        return TestApp { router: router, scoped_time: VirtualClock.slot().get() }
     }
 
     pub fn with_clock(self, clock: VirtualClock) -> TestApp {
@@ -81,6 +82,7 @@ impl TestRequest {
             ctx.body_utf8 = text ?? ""
         }
         if let Some(clock) = self.app.clock { ctx = ctx.with_clock(clock) }
+        else if let Some(ns) = self.app.scoped_time { ctx = ctx.with_scoped_time(ns) }
         let r = self.app.router.handle_ctx(ctx)
         return TestResponse { status: r.status, headers: "Content-Type: " + r.content_type + "\r\n" + r.headers,
             body: r.body, binary: r.binary }
