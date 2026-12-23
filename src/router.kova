@@ -360,7 +360,7 @@ impl Router {
             return router_copy.dispatch_matched(req_ctx)
         }
         if global_len == 0 {
-            return terminal(ctx)
+            return self.dispatch_matched(ctx)
         }
         let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
             return router_copy.global_mw_at(idx)

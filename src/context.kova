@@ -512,6 +512,7 @@ impl StateBag {
 /// Per-request execution context wrapping request metadata, body, extracted `RouteParams`,
 /// parsed `QueryMap`, request ID, deadline, and per-request typed/string state.
 pub struct Ctx {
+    negotiated: String = "",
     pub raw_method: String,
     pub raw_path: String,
     pub raw_query_str: String,
@@ -528,6 +529,16 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    pub fn with_alpn(mut self, protocol: String) -> Ctx {
+        self.negotiated = protocol
+        return self
+    }
+
+    pub fn alpn(self) -> Option[String] {
+        if self.negotiated == "" { return None }
+        return Some(self.negotiated)
+    }
+
     /// Creates a new `Ctx` from an owned `HttpRequest`, releasing the raw `Bytes` buffer cleanly.
     @io
     pub fn from_request(move request: HttpRequest, params: RouteParams) -> Ctx {

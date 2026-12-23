@@ -9,10 +9,11 @@ import std.json.{JsonCursor, JsonDecodeErr}
 import std.sync.{Mutex}
 import std.text.{byte_len, contains}
 import std.time.{Duration}
+import std.tls.{TlsStream}
 import std.validate.{validate, Validate, ValidationErrors}
 import web.{
     AccessLog, AccessLogEntry, BodyLimit, ConcurrencyLimiter, Cors, Ctx, JsonBody, Next,
-    Recovery, RequestId, Response, RouteParams, Router, Timeout, WebError,
+    Recovery, RequestId, Response, RouteParams, Router, Timeout, TlsConfig, WebError,
 }
 import std.fmt.{fmt_i64}
 
@@ -468,4 +469,14 @@ impl JsonBody for WebhookReq {
     fn from_json_body(raw: String) -> Result[WebhookReq, JsonDecodeErr] {
         return WebhookReq.from_json_typed(raw)
     }
+}
+
+@test("TLS client authentication is explicit and h2 requires a protocol handler")
+fn test_tls_config() {
+    let mut base = TlsConfig.new("cert.pem", "key.pem")
+    assert_msg(base.client_ca == None && byte_len(base.alpn()) == 9, "http/1.1 default")
+    let both = base.with_client_ca("ca.pem").with_h2(|_stream: TlsStream| -> void {})
+    assert_msg(both.client_ca == Some("ca.pem") && byte_len(both.alpn()) == 12, "mTLS and h2")
+    let mut ctx = Ctx.test_request("GET", "/", "", "", "")
+    assert_msg(ctx.alpn() == None && ctx.with_alpn("http/1.1").alpn() == Some("http/1.1"), "ALPN")
 }

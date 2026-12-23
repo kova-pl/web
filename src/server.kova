@@ -5,13 +5,17 @@ package web
 
 import std.http.types.{HttpErr, HttpLimits, HttpTimeouts}
 import std.http.wire.{HttpKeepAliveConn}
-import std.http.server.{HttpServer, ServerShutdown}
+import std.net.{TcpListener}
+import std.http.server.{ServerShutdown}
 import std.signal.{ShutdownSignal}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline, Duration}
+import tls
+import std.tls.{SharedTlsServerConfig}
 import context
 import router
 
+extern "C" fn keel_http_shutdown_accept(handle: i64, fd: i64) -> i64
 const DEFAULT_MAX_BODY_BYTES: i64 = 1048576
 const DEFAULT_WIRE_OVERHEAD_BYTES: i64 = 262144
 const DEFAULT_WORKERS: i64 = 4
@@ -23,6 +27,7 @@ const DEFAULT_IDLE_NS: u64 = 30000000000
 /// Kova virtual threads (`TaskMgr` / `TaskScope`) and `ServerShutdown`.
 pub struct WebServer {
     router: Router,
+    tls_config: Option[TlsConfig] = None,
     host: String,
     port: u16,
     max_body_bytes: i64,
@@ -37,7 +42,7 @@ pub struct WebServer {
 }
 
 fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTimeouts,
-    max_body_bytes: i64, keep_alive: bool) -> void {
+    max_body_bytes: i64, keep_alive: bool, alpn: String) -> void {
     defer conn.close()
     conn.set_timeouts(timeouts)
     while true {
@@ -60,14 +65,14 @@ fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTim
         let Some(move request) = next else { return }
         let body_len = request.body.len()
         let resp = if max_body_bytes >= 0 && body_len > max_body_bytes {
-            let candidate = app.handle(move request)
+            let candidate = app.handle_ctx(Ctx.from_request(move request, RouteParams.empty()).with_alpn(alpn))
             if candidate.status == 413 {
                 candidate
             } else {
                 Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
             }
         } else {
-            app.handle(move request)
+            app.handle_ctx(Ctx.from_request(move request, RouteParams.empty()).with_alpn(alpn))
         }
 
         let mut wire_resp = resp.into_http_response()
@@ -103,6 +108,11 @@ impl WebServer {
             graceful_shutdown: true,
             ready_hook: None,
         }
+    }
+
+    pub fn with_tls(mut self, config: TlsConfig) -> WebServer {
+        self.tls_config = Some(config)
+        return self
     }
 
     pub fn bind(mut self, host: String, port: u16) -> WebServer {
@@ -182,11 +192,21 @@ impl WebServer {
     /// When `graceful_shutdown` is enabled, `SIGINT`/`SIGTERM` also signals `shutdown`.
     @io
     pub fn serve_with_shutdown(self, shutdown: ServerShutdown) -> Result[void, HttpErr] {
-        let mut listener = HttpServer.bind(self.host, self.port)?
-        listener = listener.with_limits(HttpLimits { body_bytes: self.effective_wire_limit() })
+        assert_msg(builtin.size_of[ServerShutdown]() == 8, "incompatible Kova shutdown ABI")
+        assert_msg(builtin.size_of[SharedTlsServerConfig]() == 8, "incompatible Kova TLS ABI")
+        assert_msg(builtin.size_of[ManagedConnection]() == builtin.size_of[HttpKeepAliveConn](), "incompatible Kova HTTP ABI")
+        let mut prepared: Option[SharedTlsServerConfig] = None
+        let mut h2: Option[H2Handler] = None
+        if let Some(config) = self.tls_config {
+            prepared = Some(config.prepare()?)
+            h2 = config.h2
+        }
+        defer release_tls(prepared)
+        let limits = HttpLimits { body_bytes: self.effective_wire_limit() }
+        let mut listener = TcpListener.bind(self.host, self.port) catch err { return Err(HttpErr.Network(err)) }
         defer listener.close()
 
-        let bound_port = listener.port()
+        let bound_port = listener.port
         let manager = TaskMgr.isolated(self.workers, self.max_tasks)
         defer manager.destroy()
 
@@ -218,17 +238,16 @@ impl WebServer {
         let keep_alive = self.keep_alive
 
         while true {
-            let next_conn = listener.accept_until(shutdown) catch err {
-                match err {
-                    HttpErr.Canceled => { break },
-                    _ => { continue },
-                }
-            }
-            let Some(move conn) = next_conn else { break }
+            let sp = unsafe { builtin.ptr_cast[*mut i64](&shutdown) }
+            let peer = unsafe { keel_http_shutdown_accept(*sp, listener.fd) }
+            if peer <= 0 { break }
             peers.spawn(move || {
-                serve_connection(move conn, app, timeouts, max_body, keep_alive)
-            }) catch _ {
-            }
+                if let Some(config) = prepared {
+                    accept_secure(peer, config, h2, timeouts.read_header_ns, limits, app, timeouts, max_body, keep_alive)
+                } else {
+                    accept_plain(peer, limits, app, timeouts, max_body, keep_alive)
+                }
+            }) catch { unsafe { keel_http_peer_close(peer) } }
         }
 
         shutdown.wait_drained() catch {}

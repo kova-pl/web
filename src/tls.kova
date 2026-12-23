@@ -1,0 +1,124 @@
+//! Prepared server TLS and the Kova 0.5 managed HTTP transport adapter.
+package web
+
+import std.bytes.{Bytes}
+import router
+import std.http.types.{HttpErr, HttpLimits, HttpTimeouts}
+import std.http.wire.{HttpKeepAliveConn}
+import std.net.{TcpStream}
+import std.net.address.{AddrPort}
+import std.time.{Deadline, Duration}
+import std.tls.{TlsErr, TlsServerConfig, SharedTlsServerConfig, TlsStream}
+
+extern "C" fn keel_tls_server_config_create(cert: String, key: String, ca: String, minimum: i32, protocols: i64) -> i64
+extern "C" fn keel_http_peer_fd(peer: i64) -> i64
+extern "C" fn keel_http_peer_close(peer: i64) -> void
+extern "C" fn keel_http_wire_open_peer(peer: i64, tls: i64) -> i64
+
+pub type H2Handler = fn(TlsStream) -> void
+
+pub struct TlsConfig {
+    pub identity: TlsServerConfig,
+    pub client_ca: Option[String],
+    pub h2: Option[H2Handler],
+}
+
+impl TlsConfig {
+    pub fn new(cert: String, key: String) -> TlsConfig {
+        return TlsConfig { identity: TlsServerConfig.new(cert, key), client_ca: None, h2: None }
+    }
+
+    pub fn with_client_ca(mut self, path: String) -> TlsConfig {
+        self.client_ca = Some(path)
+        return self
+    }
+
+    /// The callback borrows the negotiated TLS stream until it returns.
+    pub fn with_h2(mut self, handler: H2Handler) -> TlsConfig {
+        self.h2 = Some(handler)
+        return self
+    }
+
+    pub fn alpn(self) -> String {
+        if let Some(_) = self.h2 { return "\x02h2\x08http/1.1" }
+        return "\x08http/1.1"
+    }
+
+    pub fn prepare(self) -> Result[SharedTlsServerConfig, HttpErr] {
+        let protocols = Bytes.from_str(self.alpn()) catch { return Err(HttpErr.OutOfMemory) }
+        defer protocols.drop()
+        if let Some(ca) = self.client_ca {
+            if ca == "" { return Err(HttpErr.Tls(TlsErr.BadConfig)) }
+            // std.tls 0.5 passes an empty CA to this same runtime entry point.
+            let handle = unsafe { keel_tls_server_config_create(self.identity.cert_file,
+                self.identity.key_file, ca, 771, protocols.runtime_handle()) }
+            if handle <= 0 { return Err(HttpErr.Tls(TlsErr.BadConfig)) }
+            let p = unsafe { builtin.ptr_cast[*mut SharedTlsServerConfig](&handle) }
+            return Ok(unsafe { *p })
+        }
+        let prepared = self.identity.prepare_with_alpn(protocols) catch err { return Err(HttpErr.Tls(err)) }
+        return Ok(prepared)
+    }
+}
+
+// Matches std.http.wire.HttpSocket.open_peer in 0.5, whose TLS overload is private.
+struct ManagedSocket {
+    handle: i64,
+    limits: HttpLimits,
+    managed: bool,
+    plain_fd: i64,
+}
+struct ManagedConnection {
+    socket: ManagedSocket,
+    peer: Option[AddrPort],
+}
+
+fn accept_secure(peer: i64, config: SharedTlsServerConfig, h2: Option[H2Handler],
+    timeout: u64, limits: HttpLimits, app: Router, timeouts: HttpTimeouts,
+    max_body: i64, keep_alive: bool) -> void {
+    let stream = TcpStream.__from_fd_value(unsafe { keel_http_peer_fd(peer) })
+    let deadline = if timeout == 0 { Deadline.none() } else {
+        Deadline.after(Duration.from_ns(builtin.lossy_to[i64](timeout)))
+    }
+    let tls = TlsStream.accept_prepared(stream, config, deadline) catch {
+        unsafe { keel_http_peer_close(peer) }
+        return
+    }
+    let mut selected = ""
+    if let Some(bytes) = tls.selected_alpn() catch { None } {
+        selected = bytes.to_str() catch { "" }
+        bytes.drop()
+    }
+    let handle = unsafe { keel_http_wire_open_peer(peer, tls.runtime_handle()) }
+    if handle == 0 { return }
+    let raw = ManagedConnection {
+        socket: ManagedSocket { handle: handle, limits: limits, managed: true, plain_fd: -1 },
+        peer: None,
+    }
+    let p = unsafe { builtin.ptr_cast[*mut HttpKeepAliveConn](&raw) }
+    let conn = unsafe { *p }
+    if selected == "h2" {
+        if let Some(handler) = h2 { handler(tls) }
+        conn.close()
+        return
+    }
+    serve_connection(move conn, app, timeouts, max_body, keep_alive, selected)
+}
+
+fn release_tls(config: Option[SharedTlsServerConfig]) -> void {
+    if let Some(prepared) = config { prepared.destroy() }
+}
+
+fn accept_plain(peer: i64, limits: HttpLimits, app: Router, timeouts: HttpTimeouts,
+    max_body: i64, keep_alive: bool) -> void {
+    let fd = unsafe { keel_http_peer_fd(peer) }
+    let handle = unsafe { keel_http_wire_open_peer(peer, 0) }
+    if handle == 0 { return }
+    let raw = ManagedConnection {
+        socket: ManagedSocket { handle: handle, limits: limits, managed: true, plain_fd: fd },
+        peer: None,
+    }
+    let p = unsafe { builtin.ptr_cast[*mut HttpKeepAliveConn](&raw) }
+    let conn = unsafe { *p }
+    serve_connection(move conn, app, timeouts, max_body, keep_alive, "")
+}
