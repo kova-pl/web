@@ -123,8 +123,12 @@ fn test_contract() {
             response_schema: "Item", security: "bearerAuth" })
     let _ = r.post("/items/{id}", |c: Ctx| -> Response { return Response.no_content() })
         .describe(RouteMeta { request_schema: "Item", responses: "{\"204\":{\"description\":\"Saved\"}}" })
+    let _ = r.patch("/items/{itemKey}", |c: Ctx| -> Response { return Response.no_content() })
+        .describe(RouteMeta { operation_id: "updateItem" })
     let info = OpenApiInfo { title: "Items", version: "1", schemas: "{\"Item\":{\"type\":\"object\"}}" }
     let doc = r.openapi_json(info)
+    assert_msg(!contains(doc, "itemKey"), "one canonical path and parameter name")
+    assert_msg(contains(doc, "\"patch\":{\"operationId\":\"updateItem\""), "merged patch")
     let cursor = JsonCursor.new(doc)
     cursor.skip_value() catch { assert_msg(false, "JSON") }
     cursor.expect_eof() catch { assert_msg(false, "trailing") }

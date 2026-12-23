@@ -30,14 +30,18 @@ pub struct RouteMeta {
     pub security: String = "",
 }
 
-fn template_path(pattern: String) -> String {
+fn template_path(pattern: String, named: bool) -> String {
     let segments = split_vec(pattern, "/")
     defer segments.drop()
     let mut result = ""
     let mut i = 1
     while i < segments.len() {
         let s = segments[i]
-        if starts_with(s, ":") || starts_with(s, "*") {
+        let shorthand = starts_with(s, ":") || starts_with(s, "*")
+        let braced = starts_with(s, "{") && ends_with(s, "}") && byte_len(s) > 2
+        if !named && (shorthand || braced) {
+            result = result + "/{}"
+        } else if shorthand {
             result = result + "/{" + byte_slice(s, 1, byte_len(s)) + "}"
         } else { result = result + "/" + s }
         i += 1
@@ -144,23 +148,25 @@ impl OpenApiBuilder {
         b.end_object()
         b.begin_field_object("paths")
         let count = app.route_count()
-        let mut paths = Vec[String].new()
-        defer paths.drop()
+        let mut shapes = Vec[String].new()
+        defer shapes.drop()
         let mut i = 0
         while i < count {
-            paths.push(template_path(app.route_at(i).pattern))
+            shapes.push(template_path(app.route_at(i).pattern, false))
             i += 1
         }
         i = 0
         while i < count {
-            let path = paths[i]
+            let shape = shapes[i]
             let mut j = 0
             let mut seen = false
             while j < i {
-                if paths[j] == path { seen = true; break }
+                if shapes[j] == shape { seen = true; break }
                 j += 1
             }
             if !seen {
+                // The first registered spelling supplies names for every method.
+                let path = template_path(app.route_at(i).pattern, true)
                 b.begin_field_object(path)
                 b.field_raw("parameters", parameters(path))
                 let mut mask = 0
@@ -168,7 +174,7 @@ impl OpenApiBuilder {
                 while j < count {
                     let e = app.route_at(j)
                     let bit = method_bit(e.method)
-                    if e.method != HttpMethod.Connect && (mask & bit) == 0 && paths[j] == path {
+                    if e.method != HttpMethod.Connect && (mask & bit) == 0 && shapes[j] == shape {
                         b.field_raw(to_lower(e.method.as_str()), operation(e.meta_info))
                         mask = mask | bit
                     }
