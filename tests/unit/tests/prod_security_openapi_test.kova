@@ -3,7 +3,8 @@ package web_unit_test
 import std.time.{Duration}
 import std.text.{contains, replace_all}
 import std.bytes.{Bytes}
-import web.{Jwk, Jwks, JwtAuth, jwt_sign, SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
+import std.json.{JsonCursor}
+import web.{OpenApiInfo, RouteMeta, Jwk, Jwks, JwtAuth, jwt_sign, SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
 
 @test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
 fn test_clock_pipeline() {
@@ -96,4 +97,25 @@ fn test_jwt() {
     assert_msg(req.header("Authorization", "Bearer " + forged).send().status == 401, "wrong signing key")
     clock.advance(Duration.from_secs(1))
     assert_msg(bearer.send().status == 401, "expired")
+}
+
+@test("OpenAPI merges templated methods, metadata and component references")
+fn test_contract() {
+    let r = Router.new()
+    defer r.destroy()
+    let _ = r.get("/items/:id", |c: Ctx| -> Response { return Response.ok_json("{}") })
+        .describe(RouteMeta { summary: "Get item", operation_id: "getItem", tags: "items,read",
+            response_schema: "Item", security: "bearerAuth" })
+    let _ = r.post("/items/{id}", |c: Ctx| -> Response { return Response.no_content() })
+        .describe(RouteMeta { request_schema: "Item", responses: "{\"204\":{\"description\":\"Saved\"}}" })
+    let info = OpenApiInfo { title: "Items", version: "1", schemas: "{\"Item\":{\"type\":\"object\"}}" }
+    let doc = r.openapi_json(info)
+    let cursor = JsonCursor.new(doc)
+    cursor.skip_value() catch { assert_msg(false, "JSON") }
+    cursor.expect_eof() catch { assert_msg(false, "trailing") }
+    let expected: []String = ["\"openapi\":\"3.1.0\"", "/items/{id}", "\"name\":\"id\"", "\"in\":\"path\"",
+        "getItem", "requestBody", "#/components/schemas/Item", "securitySchemes", "bearerAuth", "Saved"]
+    for part in expected { assert_msg(contains(doc, part), part) }
+    let _ = r.serve_openapi("/openapi.json", info)
+    assert_msg(TestApp.new(r).get("/openapi.json").send().body == doc, "snapshot")
 }

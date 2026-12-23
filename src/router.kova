@@ -4,6 +4,7 @@
 package web
 
 import streams
+import openapi
 
 import std.sync.{Mutex}
 import std.collections.{Vec}
@@ -17,6 +18,7 @@ extern "C" fn calloc(count: i64, size: i64) -> i64
 extern "C" fn free(p: i64) -> void
 
 struct RouteEntry {
+    meta_info: RouteMeta = RouteMeta {},
     method: HttpMethod,
     pattern: String,
     handler: Endpoint,
@@ -306,6 +308,29 @@ impl Router {
 
     pub fn delete_try(self, pattern: String, handler: TryHandler) -> Router {
         return self.endpoint(HttpMethod.Delete, pattern, Endpoint.Fallible(handler))
+    }
+
+    /// Annotate the most recently registered route during single-threaded setup.
+    pub fn describe(self, info: RouteMeta) -> Router {
+        let p = router_core_ptr(self.addr)
+        let lock = unsafe { (*p).registration }
+        let guard = lock.lock()
+        defer guard.drop()
+        let index = self.route_count() - 1
+        assert_msg(index >= 0, "describe requires a registered route")
+        let mut entry = self.route_at(index)
+        entry.meta_info = info
+        unsafe { let _ = (*p).routes.set(index, entry) }
+        return self
+    }
+
+    pub fn openapi_json(self, info: OpenApiInfo) -> String {
+        return OpenApiBuilder.new(info).build(self)
+    }
+
+    /// Register after the documented routes. Store a snapshot, avoiding an escaping closure.
+    pub fn serve_openapi(self, path: String, info: OpenApiInfo) -> Router {
+        return self.endpoint(HttpMethod.Get, path, Endpoint.Document(self.openapi_json(info)))
     }
 
     pub fn route_count(self) -> i64 {

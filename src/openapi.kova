@@ -1,0 +1,187 @@
+//! OpenAPI 3.1 contracts built from registered routes.
+package web
+
+import router
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.http.types.{HttpMethod}
+import std.text.{split_vec, trim, byte_slice, byte_len, starts_with, ends_with, to_lower}
+
+/// Schemas and security_schemes are trusted JSON objects keyed by component name.
+pub struct OpenApiInfo {
+    pub title: String,
+    pub version: String,
+    pub schemas: String = "{}",
+    pub security_schemes: String = "{\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}}",
+}
+
+/// Use component names for schemas and security, comma-separated tags, and an
+/// optional complete Responses Object (overrides the default 200 response).
+pub struct RouteMeta {
+    pub summary: String = "",
+    pub description: String = "",
+    pub tags: String = "",
+    pub operation_id: String = "",
+    pub request_schema: String = "",
+    pub response_schema: String = "",
+    pub responses: String = "",
+    pub security: String = "",
+}
+
+fn template_path(pattern: String) -> String {
+    let segments = split_vec(pattern, "/")
+    defer segments.drop()
+    let mut result = ""
+    let mut i = 1
+    while i < segments.len() {
+        let s = segments[i]
+        if starts_with(s, ":") || starts_with(s, "*") {
+            result = result + "/{" + byte_slice(s, 1, byte_len(s)) + "}"
+        } else { result = result + "/" + s }
+        i += 1
+    }
+    return result
+}
+
+fn parameters(path: String) -> String {
+    let parts = split_vec(path, "/")
+    defer parts.drop()
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_array()
+    let mut i = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if starts_with(part, "{") && ends_with(part, "}") && byte_len(part) > 2 {
+            b.begin_object()
+            b.field_str("name", byte_slice(part, 1, byte_len(part) - 1))
+            b.field_str("in", "path")
+            b.field_bool("required", true)
+            b.field_raw("schema", "{\"type\":\"string\"}")
+            b.end_object()
+        }
+        i += 1
+    }
+    b.end_array()
+    return b.finish()
+}
+
+fn json_content(schema: String) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.begin_field_object("application/json")
+    b.begin_field_object("schema")
+    b.field_str("$ref", "#/components/schemas/" + schema)
+    b.end_object()
+    b.end_object()
+    b.end_object()
+    return b.finish()
+}
+
+fn operation(m: RouteMeta) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    if m.summary != "" { b.field_str("summary", m.summary) }
+    if m.description != "" { b.field_str("description", m.description) }
+    if m.operation_id != "" { b.field_str("operationId", m.operation_id) }
+    if m.tags != "" {
+        let tags = split_vec(m.tags, ",")
+        defer tags.drop()
+        b.begin_field_array("tags")
+        let mut i = 0
+        while i < tags.len() {
+            b.elem_str(trim(tags[i]))
+            i += 1
+        }
+        b.end_array()
+    }
+    if m.security != "" {
+        b.begin_field_array("security")
+        b.begin_object()
+        b.field_raw(m.security, "[]")
+        b.end_object()
+        b.end_array()
+    }
+    if m.request_schema != "" {
+        b.begin_field_object("requestBody")
+        b.field_bool("required", true)
+        b.field_raw("content", json_content(m.request_schema))
+        b.end_object()
+    }
+    if m.responses != "" { b.field_raw("responses", m.responses) }
+    else {
+        b.begin_field_object("responses")
+        b.begin_field_object("200")
+        b.field_str("description", "Success")
+        if m.response_schema != "" { b.field_raw("content", json_content(m.response_schema)) }
+        b.end_object()
+        b.end_object()
+    }
+    b.end_object()
+    return b.finish()
+}
+
+pub struct OpenApiBuilder {
+    info: OpenApiInfo,
+}
+
+impl OpenApiBuilder {
+    pub fn new(info: OpenApiInfo) -> OpenApiBuilder { return OpenApiBuilder { info: info } }
+
+    pub fn build(self, app: Router) -> String {
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_object()
+        b.field_str("openapi", "3.1.0")
+        b.field_str("jsonSchemaDialect", "https://json-schema.org/draft/2020-12/schema")
+        b.begin_field_object("info")
+        b.field_str("title", self.info.title)
+        b.field_str("version", self.info.version)
+        b.end_object()
+        b.begin_field_object("paths")
+        let count = app.route_count()
+        let mut paths = Vec[String].new()
+        defer paths.drop()
+        let mut i = 0
+        while i < count {
+            paths.push(template_path(app.route_at(i).pattern))
+            i += 1
+        }
+        i = 0
+        while i < count {
+            let path = paths[i]
+            let mut j = 0
+            let mut seen = false
+            while j < i {
+                if paths[j] == path { seen = true; break }
+                j += 1
+            }
+            if !seen {
+                b.begin_field_object(path)
+                b.field_raw("parameters", parameters(path))
+                let mut mask = 0
+                j = i
+                while j < count {
+                    let e = app.route_at(j)
+                    let bit = method_bit(e.method)
+                    if e.method != HttpMethod.Connect && (mask & bit) == 0 && paths[j] == path {
+                        b.field_raw(to_lower(e.method.as_str()), operation(e.meta_info))
+                        mask = mask | bit
+                    }
+                    j += 1
+                }
+                b.end_object()
+            }
+            i += 1
+        }
+        b.end_object()
+        b.begin_field_object("components")
+        b.field_raw("schemas", self.info.schemas)
+        b.field_raw("securitySchemes", self.info.security_schemes)
+        b.end_object()
+        b.end_object()
+        return b.finish()
+    }
+}

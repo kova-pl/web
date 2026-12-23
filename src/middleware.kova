@@ -54,6 +54,7 @@ pub fn middleware_fn(mw: CustomMiddleware) -> Middleware {
 }
 
 pub enum Endpoint {
+    Document(String),
     Plain(Handler),
     Files(StaticFiles),
     WebSocket(WsHandler),
@@ -64,6 +65,7 @@ pub enum Endpoint {
 impl Endpoint {
     fn run(self, ctx: Ctx) -> Response {
         return match self {
+            Endpoint.Document(body) => Response.ok_json(body),
             Endpoint.WebSocket(handler) => upgrade(ctx, handler),
             Endpoint.Events(handler) => events(ctx, handler),
             Endpoint.Files(files) => files.serve(ctx, ctx.param("asset") ?? ""),
