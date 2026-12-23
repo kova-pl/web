@@ -3,7 +3,7 @@ package live
 import std.text.{parse_i64}
 import std.tls.{TlsStream}
 import std.fmt.{fmt_i64}
-import web.{Router, ConcurrencyLimiter, RequestId, Cors, BodyLimit, MultipartError, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
+import web.{Middleware, Next, StreamAction, SseHandler, Router, ConcurrencyLimiter, RequestId, Cors, BodyLimit, MultipartError, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
 import std.process.{env_get}
 import std.http.sse.{SseStream, SseEvent}
 
@@ -16,6 +16,16 @@ fn main() -> i64 {
     defer limiter.destroy()
     let _ = app.use_middleware(limiter.middleware())
     let _ = app.use_middleware(BodyLimit.new(70000))
+    let report_permits: SseHandler = |_ctx: Ctx, mut stream: SseStream| -> void {
+        stream.push_data(fmt_i64(limiter.inflight())) catch {}
+    }
+    let _ = app.use_middleware(Middleware.Custom(|ctx: Ctx, next: Next| -> Response {
+        if ctx.path() == "/permit" {
+            return Response { status: 200, content_type: "text/event-stream", headers: "", body: "",
+                stream: Some(StreamAction.Events(ctx, report_permits)) }
+        }
+        return next.run(ctx)
+    }))
     let port = parse_i64(env_get("WEB_PORT") ?? "") ?? 0
     let _ = app.get("/", |ctx: Ctx| -> Response {
         return Response.ok_text(ctx.alpn() ?? "none")

@@ -77,7 +77,7 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
                 .with_alpn(alpn).with_upload(request.body, max_body_bytes)
             if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
             if ctx.body_len() > max_body_bytes {
-                app.reject_oversized(ctx)
+                app.reject_oversized(ctx, held)
             } else {
                 app.dispatch(ctx, held)
             }
@@ -96,7 +96,7 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
                 ctx.raw_body_len = body.len()
                 ctx.body_is_utf8 = false
                 body.drop()
-                app.reject_oversized(ctx)
+                app.reject_oversized(ctx, held)
             } else {
                 let owned = HttpRequest { method: request.method, path: request.path, query: request.query,
                     headers: request.headers, body: move body, peer: request.peer }

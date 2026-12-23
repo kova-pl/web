@@ -52,6 +52,14 @@ def request(port, path, **headers):
 
 def plain(port, compressed):
     assert request(port, "/")[2] == b"none"
+    # Middleware can return SSE before the oversized request reaches the 413 handler.
+    for media in ("application/octet-stream", "multipart/form-data; boundary=x"):
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            conn.request("POST", "/permit", b"x" * 68001, {"Content-Type": media})
+            response = conn.getresponse()
+            assert response.status == 200
+            assert response.read() == b"data: 1\n\n", media
+        assert request(port, "/")[0] == 200
     for size, media, detail in [
         (68001, "application/octet-stream", b"server limit"),
         (68001, "multipart/form-data; boundary=x", b"server limit"),

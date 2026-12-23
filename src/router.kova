@@ -404,11 +404,11 @@ impl Router {
         return self.dispatch_with_terminal(ctx, leases, None)
     }
 
-    fn reject_oversized(self, ctx: Ctx) -> Response {
+    fn reject_oversized(self, ctx: Ctx, leases: StreamLeases) -> Response {
         let reject: Handler = |_ctx: Ctx| -> Response {
             return Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
         }
-        return self.dispatch_with_terminal(ctx, None, Some(Endpoint.Plain(reject)))
+        return self.dispatch_with_terminal(ctx, leases, Some(Endpoint.Plain(reject)))
     }
 
     fn dispatch_with_terminal(self, ctx: Ctx, leases: StreamLeases, rejection: Option[Endpoint]) -> Response {
