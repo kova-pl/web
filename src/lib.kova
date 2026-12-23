@@ -14,7 +14,7 @@ import context.{Response, VirtualClock}
 import multipart.{MultipartParser, MultipartPart, MultipartError, MultipartLimits}
 import middleware.{AccessLog, Recovery, RequestId}
 import router.{Router}
-import security.{SecurityHeaders, RealIp, CsrfGuard}
+import security.{CookieJar, SignedCookie, SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard}
 import test_app.{TestApp, TestRequest, TestResponse}
 import server.{WebServer}
 import tls.{TlsConfig, H2Handler}

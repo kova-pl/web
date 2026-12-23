@@ -2,7 +2,7 @@ package web_unit_test
 
 import std.time.{Duration}
 import std.text.{contains}
-import web.{SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
+import web.{SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
 
 @test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
 fn test_clock_pipeline() {
@@ -35,4 +35,24 @@ fn test_guards() {
     let denied = post.header("X-CSRF-Token", "xyz").send()
     assert_msg(denied.status == 403 && contains(denied.headers, "X-Content-Type-Options: nosniff"), "denied")
     assert_msg(post.header("X-CSRF-Token", "abc").send().status == 200, "accepted")
+}
+
+@test("Signed session rejects tampering and expires at virtual TTL")
+fn test_signed_session() {
+    let store = SessionStore.new("0123456789abcdef0123456789abcdef", 60)
+    let clock = VirtualClock.new(500)
+    defer clock.destroy()
+    let router = Router.new()
+    defer router.destroy()
+    let _ = router.use_middleware(SessionMiddleware.new(store))
+    let _ = router.get("/", |ctx: Ctx| -> Response {
+        return store.save(ctx, Response.ok_text(ctx.state("session") ?? "guest"), "user")
+    })
+    let token = store.cookie.sign("user", 500)
+    assert_msg(store.cookie.verify(token + "a", 500) == None, "tampered")
+    let req = TestApp.new(router).with_clock(clock).get("/").header("Cookie", "__Host-session=" + token)
+    let first = req.send()
+    assert_msg(first.body == "user" && contains(first.headers, token + "; Path=/; Max-Age=60; SameSite=Lax; HttpOnly; Secure"), "signed session")
+    clock.advance(Duration.from_secs(60))
+    assert_msg(req.send().body == "guest", "expired")
 }

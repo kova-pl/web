@@ -1,6 +1,9 @@
 package web
 
 import context
+import std.encoding.{ByteString, base64_encode_bytes, base64_decode}
+import std.fmt.{fmt_i64}
+import std.text.{replace_all, parse_i64}
 import middleware
 import std.crypto.{ct_eq, hmac_sha256_hex}
 import std.net.address.{IpAddr, IpPrefix, AddrPort}
@@ -131,4 +134,107 @@ impl RealIp {
     fn apply(self, ctx: Ctx, next: Next) -> Response {
         return next.run(ctx.with_state("real_ip", self.resolve(ctx)))
     }
+}
+
+fn base64url(data: ByteString) -> String {
+    let b64 = base64_encode_bytes(data)
+    return replace_all(replace_all(replace_all(b64, "+", "-"), "/", "_"), "=", "")
+}
+
+fn decode_url(s: String) -> Option[ByteString] {
+    let mut padded = replace_all(replace_all(s, "-", "+"), "_", "/")
+    while byte_len(padded) % 4 != 0 { padded = padded + "=" }
+    let data = base64_decode(padded) catch { return None }
+    if base64url(data) != s { return None }
+    return Some(data)
+}
+
+pub struct CookieJar {
+    pub http_only: bool = true,
+    pub secure: bool = true,
+    pub same_site: String = "Lax",
+    pub path: String = "/",
+}
+
+impl CookieJar {
+    fn attributes(self, ttl: i64) -> String {
+        let mut attrs = "; Path=" + self.path + "; Max-Age=" + fmt_i64(ttl) + "; SameSite=" + self.same_site
+        if self.http_only { attrs = attrs + "; HttpOnly" }
+        if self.secure { attrs = attrs + "; Secure" }
+        return attrs
+    }
+}
+
+/// Authenticated, readable payload. Use an independent random secret of at least 32 bytes.
+pub struct SignedCookie {
+    name: String,
+    key: String,
+    ttl: i64,
+    pub jar: CookieJar,
+}
+
+impl SignedCookie {
+    pub fn new(name: String, key: String, ttl_seconds: i64) -> SignedCookie {
+        assert_msg(web_is_valid_header_name(name) && byte_len(key) >= 32 && ttl_seconds > 0, "invalid signed cookie configuration")
+        return SignedCookie { name: name, key: key, ttl: ttl_seconds, jar: CookieJar {} }
+    }
+
+    fn mac(self, payload: String) -> String {
+        return hmac_sha256_hex(self.key, "web.cookie." + self.name + "=" + payload)
+    }
+
+    pub fn sign(self, value: String, now: i64) -> String {
+        let payload = fmt_i64(now.saturating_add(self.ttl)) + "." + base64url(ByteString.from_str(value))
+        return self.mac(payload) + "." + payload
+    }
+
+    pub fn verify(self, token: String, now: i64) -> Option[String] {
+        let Some((tag, payload)) = split_once(token, ".") else { return None }
+        if byte_len(tag) != 64 || !ct_eq(tag, self.mac(payload)) { return None }
+        let Some((expiry, encoded)) = split_once(payload, ".") else { return None }
+        let Some(end) = parse_i64(expiry) else { return None }
+        if end <= now { return None }
+        let Some(data) = decode_url(encoded) else { return None }
+        return data.as_text()
+    }
+
+    pub fn set(self, ctx: Ctx, r: Response, value: String) -> Response {
+        let token = self.sign(value, ctx.unix_seconds())
+        return r.with_header("Set-Cookie", self.name + "=" + token + self.jar.attributes(self.ttl))
+    }
+
+    pub fn read(self, ctx: Ctx) -> Option[String] {
+        let Some(token) = ctx.cookie(self.name) else { return None }
+        return self.verify(token, ctx.unix_seconds())
+    }
+
+    pub fn clear(self, r: Response) -> Response {
+        return r.with_header("Set-Cookie", self.name + "=" + self.jar.attributes(0))
+    }
+}
+
+/// Cookie-backed sessions. Store a non-secret identifier or public state.
+/// Expired and invalid cookies are anonymous. Clearing removes the browser copy.
+pub struct SessionStore {
+    pub cookie: SignedCookie,
+}
+
+impl SessionStore {
+    pub fn new(key: String, ttl_seconds: i64) -> SessionStore {
+        return SessionStore { cookie: SignedCookie.new("__Host-session", key, ttl_seconds) }
+    }
+
+    pub fn save(self, ctx: Ctx, response: Response, value: String) -> Response {
+        return self.cookie.set(ctx, response, value)
+    }
+
+    fn apply(self, ctx: Ctx, next: Next) -> Response {
+        if let Some(value) = self.cookie.read(ctx) { return next.run(ctx.with_state("session", value)) }
+        return next.run(ctx)
+    }
+}
+
+pub struct SessionMiddleware {}
+impl SessionMiddleware {
+    pub fn new(store: SessionStore) -> Middleware { return Middleware.Sessions(store) }
 }

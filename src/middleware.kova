@@ -44,6 +44,7 @@ pub enum Middleware {
     Secure(SecurityHeaders),
     Proxy(RealIp),
     Csrf(CsrfGuard),
+    Sessions(SessionStore),
     Timed(i64),
 }
 
@@ -475,6 +476,7 @@ impl Middleware {
             Middleware.Secure(config) => config.apply(ctx, next),
             Middleware.Proxy(config) => config.apply(ctx, next),
             Middleware.Csrf(config) => config.apply(ctx, next),
+            Middleware.Sessions(config) => config.apply(ctx, next),
             Middleware.Timed(budget_ns) => Timeout.apply(ctx, next, budget_ns),
         }
     }
