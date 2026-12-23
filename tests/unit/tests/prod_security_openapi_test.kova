@@ -1,7 +1,7 @@
 package web_unit_test
 
 import std.time.{Duration}
-import std.text.{contains, replace_all}
+import std.text.{contains, replace_all, split_vec}
 import std.fmt.{fmt_i64}
 import std.bytes.{Bytes}
 import std.json.{JsonCursor, JsonDecodeErr}
@@ -154,6 +154,27 @@ fn test_contract_wildcard_overlap() {
     assert_msg(contains(doc, "\"/files/{rest}\":") && !contains(doc, "/files/{id}"), "one canonical path")
     assert_msg(contains(doc, "\"get\":{\"operationId\":\"getTree\""), "first GET wins")
     assert_msg(contains(doc, "\"x-kova-conflicts\":[{\"method\":\"GET\",\"pattern\":\"/files/:id\",\"operation\":{\"operationId\":\"getFile\""), "conflicting GET diagnosed")
+}
+
+@test("OpenAPI merges methods under one path even when capture names coincide")
+fn test_contract_wildcard_methods() {
+    let r = Router.new()
+    defer r.destroy()
+    let _ = r.get("/files/{id}", |c: Ctx| -> Response { return Response.no_content() })
+        .describe(RouteMeta { operation_id: "getFile" })
+    let _ = r.post("/files/*id", |c: Ctx| -> Response { return Response.no_content() })
+        .describe(RouteMeta { operation_id: "postTree" })
+    let _ = r.patch("/files/*rest", |c: Ctx| -> Response { return Response.no_content() })
+        .describe(RouteMeta { operation_id: "patchTree" })
+    let doc = r.openapi_json(OpenApiInfo { title: "Files", version: "1" })
+    let parts = split_vec(doc, "\"/files/{id}\":")
+    defer parts.drop()
+    assert_msg(parts.len() == 2, "exactly one path key")
+    assert_msg(contains(doc, "\"name\":\"id\"") && !contains(doc, "rest"), "first capture name")
+    assert_msg(contains(doc, "\"get\":{\"operationId\":\"getFile\""), "parameter GET")
+    assert_msg(contains(doc, "\"post\":{\"operationId\":\"postTree\""), "same-name wildcard POST")
+    assert_msg(contains(doc, "\"patch\":{\"operationId\":\"patchTree\""), "renamed wildcard PATCH")
+    assert_msg(!contains(doc, "x-kova-conflicts"), "distinct methods are compatible")
 }
 
 pub struct ContractItem {
