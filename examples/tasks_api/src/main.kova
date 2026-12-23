@@ -30,13 +30,13 @@ import web.{
 }
 import store.{DEFAULT_LIMIT, DEFAULT_PRIORITY, TaskStore, encode_stats, encode_task}
 
-@derive(Json, JsonBody, Validate)
+@derive(Json, Validate)
 pub struct UserTag {
     @validate(non_empty: true, min_len: 2, max_len: 16, ascii_alnum: true)
     pub name: String,
 }
 
-@derive(Json, JsonBody, Validate)
+@derive(Json, Validate)
 pub struct CreateUser {
     @validate(min_len: 3, max_len: 20, ascii: true)
     pub username: String,
@@ -64,19 +64,6 @@ fn map_json_err(err: JsonDecodeErr) -> WebError {
         JsonDecodeErr.MissingField => WebError.BadRequest("missing required JSON field"),
         JsonDecodeErr.TrailingGarbage => WebError.BadRequest("malformed JSON trailing data"),
         JsonDecodeErr.MaxDepthExceeded => WebError.BadRequest("malformed JSON nesting too deep"),
-    }
-}
-
-/// Custom capturing Bearer Auth middleware closure.
-fn require_bearer(expected_token: String) -> Middleware {
-    return |ctx: Ctx, next: Next| -> Response {
-        let Some(auth) = ctx.header("authorization") else {
-            return Response.error(WebError.Unauthorized("missing Authorization header"))
-        }
-        if auth != "Bearer " + expected_token {
-            return Response.error(WebError.Unauthorized("invalid bearer token"))
-        }
-        return next.run(ctx.with_state("auth_subject", "api-client"))
     }
 }
 
@@ -182,7 +169,32 @@ fn parse_port(raw: String) -> Option[u16] {
 }
 
 @io
-pub fn build_router(app: TaskStore, api_token: String, max_body: i64) -> Router {
+fn main() -> i64 {
+    let host = env_get("KOVA_HOST") ?? "127.0.0.1"
+    let api_token = env_get("KOVA_API_TOKEN") ?? "kova-dev-token"
+
+    let port: u16 = match env_get("KOVA_PORT") {
+        Some(raw) => {
+            if raw == "" { 8080 } else {
+                let Some(p) = parse_port(raw) else {
+                    eprintln("invalid KOVA_PORT: " + raw)
+                    return 1
+                }
+                p
+            }
+        },
+        None => 8080,
+    }
+
+    let max_body: i64 = match env_get("KOVA_MAX_BODY") {
+        Some(raw) => parse_i64(raw) ?? 4096,
+        None => 4096,
+    }
+
+    let store = TaskStore.new()
+    defer store.destroy()
+
+    let app = store
     let router = Router.new()
 
     // Global middleware pipeline
@@ -207,7 +219,15 @@ pub fn build_router(app: TaskStore, api_token: String, max_body: i64) -> Router 
 
     // Authenticated `/api/v1` route group showcasing both `:id` and `{id}` syntax
     let mut v1 = router.group("/api/v1")
-    v1 = v1.use_middleware(require_bearer(api_token))
+    v1 = v1.use_middleware(|ctx: Ctx, next: Next| -> Response {
+        let Some(auth) = ctx.header("authorization") else {
+            return Response.error(WebError.Unauthorized("missing Authorization header"))
+        }
+        if auth != "Bearer " + api_token {
+            return Response.error(WebError.Unauthorized("invalid bearer token"))
+        }
+        return next.run(ctx.with_state("auth_subject", "api-client"))
+    })
 
     let _ = v1.get_try("/tasks", |ctx: Ctx| -> Result[Response, WebError] {
         return handle_list_tasks(app, ctx)
@@ -235,35 +255,7 @@ pub fn build_router(app: TaskStore, api_token: String, max_body: i64) -> Router 
         return Ok(Response.created_json(input.to_json()))
     })
 
-    return router
-}
-
-fn main() -> i64 {
-    let host = env_get("KOVA_HOST") ?? "127.0.0.1"
-    let api_token = env_get("KOVA_API_TOKEN") ?? "kova-dev-token"
-
-    let port: u16 = match env_get("KOVA_PORT") {
-        Some(raw) => {
-            if raw == "" { 8080 } else {
-                let Some(p) = parse_port(raw) else {
-                    eprintln("invalid KOVA_PORT: " + raw)
-                    return 1
-                }
-                p
-            }
-        },
-        None => 8080,
-    }
-
-    let max_body: i64 = match env_get("KOVA_MAX_BODY") {
-        Some(raw) => parse_i64(raw) ?? 4096,
-        None => 4096,
-    }
-
-    let store = TaskStore.new()
-    defer store.destroy()
-
-    let app_router = build_router(store, api_token, max_body)
+    let app_router = router
     defer app_router.destroy()
 
     let server = WebServer.new(app_router)
@@ -283,4 +275,10 @@ fn main() -> i64 {
         return 1
     }
     return 0
+}
+
+impl JsonBody for CreateUser {
+    fn from_json_body(raw: String) -> Result[CreateUser, JsonDecodeErr] {
+        return CreateUser.from_json_typed(raw)
+    }
 }

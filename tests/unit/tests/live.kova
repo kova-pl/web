@@ -1,0 +1,73 @@
+package live
+
+import std.text.{parse_i64}
+import std.tls.{TlsStream}
+import std.fmt.{fmt_i64}
+import web.{Middleware, Next, StreamAction, SseHandler, Router, ConcurrencyLimiter, RequestId, Cors, BodyLimit, MultipartError, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
+import std.process.{env_get}
+import std.http.sse.{SseStream, SseEvent}
+
+@io
+fn main() -> i64 {
+    let app = Router.new()
+    defer app.destroy()
+    let _ = app.use_middleware(RequestId.new()).use_middleware(Cors.permissive())
+    let limiter = ConcurrencyLimiter.new(1)
+    defer limiter.destroy()
+    let _ = app.use_middleware(limiter.middleware())
+    let _ = app.use_middleware(BodyLimit.new(70000))
+    let report_permits: SseHandler = |_ctx: Ctx, mut stream: SseStream| -> void {
+        stream.push_data(fmt_i64(limiter.inflight())) catch {}
+    }
+    let _ = app.use_middleware(Middleware.Custom(|ctx: Ctx, next: Next| -> Response {
+        if ctx.path() == "/permit" {
+            return Response { status: 200, content_type: "text/event-stream", headers: "", body: "",
+                stream: Some(StreamAction.Events(ctx, report_permits)) }
+        }
+        return next.run(ctx)
+    }))
+    let port = parse_i64(env_get("WEB_PORT") ?? "") ?? 0
+    let _ = app.get("/", |ctx: Ctx| -> Response {
+        return Response.ok_text(ctx.alpn() ?? "none")
+    })
+    let _ = app.get("/peer", |ctx: Ctx| -> Response { return Response.ok_text(ctx.peer_ip) })
+    let _ = app.post("/", upload)
+    let _ = app.static_files("/assets", StaticConfig { root: "assets", dynamic: true })
+    let _ = app.ws("/chat", |_ctx: Ctx, mut socket: WsConn| -> void {
+        let frame = socket.read_frame() catch { return }
+        socket.write_frame(move frame) catch {}
+    })
+    let _ = app.sse("/events", |_ctx: Ctx, mut stream: SseStream| -> void {
+        stream.push(SseEvent.named("update", "hello")) catch {}
+        stream.push_data("world") catch {}
+    })
+    let mut server = WebServer.new(app).bind("127.0.0.1", builtin.truncate[u16](port)).with_max_body(68000).with_wire_max_body(80000)
+    if let Some(cert) = env_get("WEB_CERT") {
+        let mut config = TlsConfig.new(cert, env_get("WEB_KEY") ?? "")
+        if let Some(ca) = env_get("WEB_CA") { config = config.with_client_ca(ca) }
+        config = config.with_h2(|stream: TlsStream| -> void {
+            let _ = stream.send("h2 selected")
+        })
+        server = server.with_tls(config)
+    }
+    server.serve() catch { return 1 }
+    return 0
+}
+
+fn upload(ctx: Ctx) -> Response {
+    let mut parser = ctx.multipart(MultipartLimits {}) catch { return Response.text(400, "open") }
+    let _ = parser.next_part() catch { return Response.text(400, "part") }
+    let mut n = 0
+    while true {
+        let chunk = parser.read_chunk() catch err {
+            return match err {
+                MultipartError.TooLarge => Response.text(413, "limit"),
+                _ => Response.text(400, "read"),
+            }
+        }
+        let Some(move data) = chunk else { break }
+        n += data.len()
+        data.drop()
+    }
+    return Response.ok_text(fmt_i64(n))
+}

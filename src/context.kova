@@ -5,12 +5,19 @@
 
 package web
 
+import streams
+
+import std.sync.{Mutex}
+import std.time.{Duration, unix_now_secs}
 import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.http.wire.{HttpBodyReader}
+import multipart
 import std.json.{JsonBuilder, JsonDecodeErr}
 import std.fmt.{fmt_i64}
 import std.http.types.{HttpMethod, HttpRequest, HttpResponse}
 import std.http.server.{header_value, parse_cookie}
-import std.task.{monotonic_now_ns}
+import std.task.{Local, monotonic_now_ns}
 import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_bool, parse_i64, starts_with, trim}
 import std.validate.{Validate, ValidationErrors}
 
@@ -150,15 +157,9 @@ impl WebError {
     }
 }
 
-/// Derivable trait bridging `@derive(Json)`'s inherent `from_json_typed` into
-/// generic `Ctx` JSON extractors (`ctx.json[T]()`, `ctx.json_valid[T]()`).
-///
-/// Annotate request DTOs with `@derive(Json, JsonBody, Validate)` to write:
-/// `let input = ctx.json_valid[CreateUser]()?`
+/// Implement this trait by forwarding to the DTO’s derived from_json_typed method.
 pub trait JsonBody {
-    fn from_json_body(raw: String) -> Result[Self, JsonDecodeErr] {
-        return Self.from_json_typed(raw)
-    }
+    fn from_json_body(raw: String) -> Result[Self, JsonDecodeErr]
 }
 
 /// High-level HTTP response value returned by handlers and transformed by middlewares.
@@ -167,6 +168,8 @@ pub struct Response {
     pub content_type: String,
     pub headers: String,
     pub body: String,
+    pub stream: Option[StreamAction] = None,
+    binary: Option[ByteString] = None,
 }
 
 fn web_is_valid_header_name(name: String) -> bool {
@@ -213,6 +216,17 @@ fn web_is_managed_header(name: String) -> bool {
 }
 
 impl Response {
+    fn with_bytes(mut self, data: Bytes) -> Response {
+        if let Ok(text) = data.to_str() {
+            if byte_len(text) == data.len() {
+                self.body = text
+                return self
+            }
+        }
+        self.binary = Some(ByteString.from_bytes(data))
+        return self
+    }
+
     pub fn ok_json(body: String) -> Response {
         return Response.json(200, body)
     }
@@ -276,6 +290,8 @@ impl Response {
             content_type: self.content_type,
             headers: self.headers + name + ": " + value + "\r\n",
             body: self.body,
+            binary: self.binary,
+            stream: self.stream,
         }
     }
 
@@ -312,6 +328,8 @@ impl Response {
         let is_empty_status = code == 204 || code == 304 || (code >= 100 && code < 200)
         let body_bytes = if is_empty_status {
             Bytes.new()
+        } else if let Some(data) = self.binary {
+            data.to_bytes() catch { Bytes.new() }
         } else {
             Bytes.from_str(self.body) catch { Bytes.new() }
         }
@@ -436,6 +454,10 @@ fn hex_nibble(ch: i64) -> i64 {
 }
 
 fn decode_query_component(text: String) -> Option[String] {
+    return decode_component(text, true)
+}
+
+fn decode_component(text: String, plus_is_space: bool) -> Option[String] {
     if !contains(text, "%") && !contains(text, "+") {
         return Some(text)
     }
@@ -452,7 +474,7 @@ fn decode_query_component(text: String) -> Option[String] {
             if hi < 0 || lo < 0 { return None }
             ch = hi * 16 + lo
             pos += 2
-        } else if ch == 43 {
+        } else if plus_is_space && ch == 43 {
             ch = 32
         }
         if ch == 0 { return None }
@@ -518,11 +540,18 @@ impl StateBag {
 /// Per-request execution context wrapping request metadata, body, extracted `RouteParams`,
 /// parsed `QueryMap`, request ID, deadline, and per-request typed/string state.
 pub struct Ctx {
+    pub peer_ip: String = "",
+    clock: Option[VirtualClock] = None,
+    scoped_time: Option[i64] = None,
+    incoming: Option[HttpBodyReader] = None,
+    upload_limit: i64 = -1,
+    negotiated: String = "",
     pub raw_method: String,
     pub raw_path: String,
     pub raw_query_str: String,
     pub raw_headers: String,
     raw_body_len: i64,
+    buffered_body: Option[ByteString] = None,
     body_utf8: String,
     body_is_utf8: bool,
     pub params: RouteParams,
@@ -533,7 +562,98 @@ pub struct Ctx {
     state_bag: StateBag,
 }
 
+/// Shared test timeline. Destroy once after all borrowers finish.
+pub struct VirtualClock {
+    epoch: i64,
+    ticks: Mutex[i64],
+}
+
+impl VirtualClock {
+    pub fn new(epoch_seconds: i64) -> VirtualClock {
+        return VirtualClock { epoch: epoch_seconds, ticks: Mutex[i64].new(0) }
+    }
+
+    pub fn advance(self, duration: Duration) -> void {
+        let delta = duration.as_ns()
+        assert_msg(delta >= 0, "clock cannot go backwards")
+        let _ = self.ticks.update(|t: i64| -> i64 { return t.saturating_add(delta) })
+    }
+
+    /// Bind a frozen Unix timestamp with slot.with(ns, || { return TestApp.new(router) }).
+    pub fn slot() -> Local[i64] { return Local[i64].named("web.test.clock.ns") }
+
+    pub fn timestamp_ns(self) -> i64 {
+        return self.epoch.saturating_mul(1000000000).saturating_add(self.ticks.get())
+    }
+
+    pub fn destroy(self) -> void { self.ticks.destroy() }
+}
+
 impl Ctx {
+    pub fn with_clock(mut self, clock: VirtualClock) -> Ctx {
+        self.clock = Some(clock)
+        self.started_ns = clock.ticks.get()
+        return self
+    }
+
+    fn with_scoped_time(mut self, ns: i64) -> Ctx {
+        self.scoped_time = Some(ns)
+        self.started_ns = ns
+        return self
+    }
+
+    pub fn now_ns(self) -> i64 {
+        if let Some(clock) = self.clock { return clock.ticks.get() }
+        if let Some(start) = self.scoped_time { return start }
+        return monotonic_now_ns()
+    }
+
+    pub fn unix_seconds(self) -> i64 {
+        if let Some(clock) = self.clock { return clock.epoch.saturating_add(clock.ticks.get() / 1000000000) }
+        if self.scoped_time != None { return self.now_ns() / 1000000000 }
+        return unix_now_secs()
+    }
+
+    fn with_upload(mut self, reader: HttpBodyReader, limit: i64) -> Ctx {
+        self.incoming = Some(reader)
+        self.upload_limit = limit
+        self.raw_body_len = parse_i64(self.header("content-length") ?? "0") ?? 0
+        self.body_is_utf8 = false
+        return self
+    }
+
+    fn limit_upload(self, limit: i64) -> Ctx {
+        let mut ctx = self
+        if ctx.upload_limit < 0 || limit < ctx.upload_limit {
+            ctx.upload_limit = limit
+        }
+        return ctx
+    }
+
+    /// Consume the live body once, within the request handler.
+    pub fn multipart(self, limits: MultipartLimits) -> Result[MultipartParser, MultipartError] {
+        let mut bound = limits
+        if self.upload_limit >= 0 && self.upload_limit < bound.max_total_bytes {
+            bound.max_total_bytes = self.upload_limit
+        }
+        if self.body_len() > bound.max_total_bytes { return Err(MultipartError.TooLarge) }
+        let content_type = self.header("content-type") ?? ""
+        if let Some(data) = self.buffered_body {
+            return MultipartParser.open_buffer(content_type, None, data, bound)
+        }
+        return MultipartParser.open(content_type, self.incoming, self.body_utf8, bound)
+    }
+
+    pub fn with_alpn(mut self, protocol: String) -> Ctx {
+        self.negotiated = protocol
+        return self
+    }
+
+    pub fn alpn(self) -> Option[String] {
+        if self.negotiated == "" { return None }
+        return Some(self.negotiated)
+    }
+
     /// Creates a new `Ctx` from an owned `HttpRequest`, releasing the raw `Bytes` buffer cleanly.
     @io
     pub fn from_request(move request: HttpRequest, params: RouteParams) -> Ctx {
@@ -548,6 +668,7 @@ impl Ctx {
             Err(_) => ("", false),
         }
         return Ctx {
+            peer_ip: match request.peer { Some(peer) => peer.addr().to_string(), None => "" },
             raw_method: method,
             raw_path: path,
             raw_query_str: query,
@@ -561,6 +682,7 @@ impl Ctx {
             started_ns: monotonic_now_ns(),
             deadline_ns: 0,
             state_bag: StateBag.empty(),
+            upload_limit: -1,
         }
     }
 
@@ -581,6 +703,7 @@ impl Ctx {
             started_ns: monotonic_now_ns(),
             deadline_ns: 0,
             state_bag: StateBag.empty(),
+            upload_limit: -1,
         }
     }
 
@@ -695,10 +818,11 @@ impl Ctx {
     /// Returns HTTP `413 Payload Too Large` if exceeded, or `400 Bad Request` on malformed JSON.
     pub fn json_max[T: JsonBody](self, max_bytes: i64) -> Result[T, WebError] {
         let body = self.body_text(max_bytes)?
-        let val = T.from_json_body(body) catch err {
-            return Err(WebError.from_json_decode_err(err))
+        let decoded: Result[T, JsonDecodeErr] = T.from_json_body(body)
+        return match decoded {
+            Ok(move value) => Ok(move value),
+            Err(err) => Err(WebError.from_json_decode_err(err)),
         }
-        return Ok(move val)
     }
 
     /// Parses the JSON request body into `T` and validates it via `std.validate.Validate`.
@@ -755,13 +879,13 @@ impl Ctx {
     /// Returns true if a request timeout deadline was configured and has elapsed.
     @io
     pub fn is_timed_out(self) -> bool {
-        return self.deadline_ns > 0 && monotonic_now_ns() >= self.deadline_ns
+        return self.deadline_ns > 0 && self.now_ns() >= self.deadline_ns
     }
 
     /// Elapsed monotonic time since request creation, in microseconds.
     @io
     pub fn elapsed_us(self) -> i64 {
-        let delta = monotonic_now_ns() - self.started_ns
+        let delta = self.now_ns() - self.started_ns
         return if delta > 0 { delta / 1000 } else { 0 }
     }
 

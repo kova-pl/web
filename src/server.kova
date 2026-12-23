@@ -3,14 +3,22 @@
 
 package web
 
-import std.http.types.{HttpErr, HttpLimits, HttpTimeouts}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.sync.{PermitLease}
+import std.bytes.bytesize.{ByteSize}
+import std.http.types.{HttpErr, HttpLimits, HttpRequest, HttpTimeouts}
 import std.http.wire.{HttpKeepAliveConn}
-import std.http.server.{HttpServer, ServerShutdown}
+import std.http.server.{header_value, HttpServer, ServerShutdown}
+import std.net.{TcpListener}
 import std.signal.{ShutdownSignal}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline, Duration}
 import context
+import multipart
 import router
+import streams
+import tls
 
 const DEFAULT_MAX_BODY_BYTES: i64 = 1048576
 const DEFAULT_WIRE_OVERHEAD_BYTES: i64 = 262144
@@ -23,6 +31,7 @@ const DEFAULT_IDLE_NS: u64 = 30000000000
 /// Kova virtual threads (`TaskMgr` / `TaskScope`) and `ServerShutdown`.
 pub struct WebServer {
     router: Router,
+    tls_config: Option[TlsConfig] = None,
     host: String,
     port: u16,
     max_body_bytes: i64,
@@ -36,15 +45,15 @@ pub struct WebServer {
     ready_hook: Option[fn(String, u16) -> void],
 }
 
-fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTimeouts,
-    max_body_bytes: i64, keep_alive: bool) -> void {
-    defer conn.close()
+fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpLimits, timeouts: HttpTimeouts,
+    max_body_bytes: i64, keep_alive: bool, alpn: String) -> void {
+    let mut conn = move incoming
     conn.set_timeouts(timeouts)
     while true {
         let readable = conn.wait_readable() catch { return }
         if !readable { return }
 
-        let next = conn.next_request() catch err {
+        let next = conn.next_request_stream() catch err {
             match err {
                 HttpErr.MessageTooLarge => {
                     let mut too_large = Response.error(
@@ -57,27 +66,61 @@ fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTim
             }
             return
         }
-        let Some(move request) = next else { return }
-        let body_len = request.body.len()
-        let resp = if max_body_bytes >= 0 && body_len > max_body_bytes {
-            let candidate = app.handle(move request)
-            if candidate.status == 413 {
-                candidate
+        let Some(mut request) = next else { return }
+        let upload = media_type(header_value(request.headers, "content-type") ?? "") == "multipart/form-data"
+        let mut leases = Vec[PermitLease].new()
+        defer leases.drop()
+        let held = Some(unsafe { builtin.ptr_cast[*mut Vec[PermitLease]](&leases) })
+        let mut reuse = keep_alive && !upload
+        let resp = if upload {
+            let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
+                .with_alpn(alpn).with_upload(request.body, max_body_bytes)
+            if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
+            if ctx.body_len() > max_body_bytes {
+                app.reject_oversized(ctx, held)
             } else {
-                Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
+                app.dispatch(ctx, held)
             }
         } else {
-            app.handle(move request)
+            let mut body = Bytes.new()
+            while body.len() <= max_body_bytes {
+                let count = request.body.read_block(mut body, ByteSize.b(16384)) catch { return }
+                if count == 0 { break }
+            }
+            if body.len() > max_body_bytes {
+                // The reader may still contain an unread suffix.
+                reuse = false
+                let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
+                    .with_alpn(alpn)
+                if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
+                ctx.raw_body_len = body.len()
+                ctx.body_is_utf8 = false
+                body.drop()
+                app.reject_oversized(ctx, held)
+            } else {
+                let owned = HttpRequest { method: request.method, path: request.path, query: request.query,
+                    headers: request.headers, body: move body, peer: request.peer }
+                app.dispatch(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn), held)
+            }
         }
 
+        if let Some(action) = resp.stream {
+            serve_stream(move conn, action, resp, max_body_bytes)
+            return
+        }
         let mut wire_resp = resp.into_http_response()
-        let send_res = conn.respond(mut wire_resp, keep_alive)
+        // std.http applies one limit to both directions. A validated file may
+        // exceed the request budget. Restore the inbound cap before reuse.
+        let larger = wire_resp.body.len() > limits.body_bytes
+        if larger {
+            conn = conn.with_limits(HttpLimits { body_bytes: wire_resp.body.len() })
+        }
+        let send_res = conn.respond(mut wire_resp, reuse)
         wire_resp.body.drop()
         send_res catch { return }
 
-        if !keep_alive {
-            return
-        }
+        if !reuse { return }
+        if larger { conn = conn.with_limits(limits) }
     }
 }
 
@@ -103,6 +146,11 @@ impl WebServer {
             graceful_shutdown: true,
             ready_hook: None,
         }
+    }
+
+    pub fn with_tls(mut self, config: TlsConfig) -> WebServer {
+        self.tls_config = Some(config)
+        return self
     }
 
     pub fn bind(mut self, host: String, port: u16) -> WebServer {
@@ -182,11 +230,6 @@ impl WebServer {
     /// When `graceful_shutdown` is enabled, `SIGINT`/`SIGTERM` also signals `shutdown`.
     @io
     pub fn serve_with_shutdown(self, shutdown: ServerShutdown) -> Result[void, HttpErr] {
-        let mut listener = HttpServer.bind(self.host, self.port)?
-        listener = listener.with_limits(HttpLimits { body_bytes: self.effective_wire_limit() })
-        defer listener.close()
-
-        let bound_port = listener.port()
         let manager = TaskMgr.isolated(self.workers, self.max_tasks)
         defer manager.destroy()
 
@@ -207,30 +250,9 @@ impl WebServer {
             }
         }
 
-        if let Some(hook) = self.ready_hook {
-            hook(self.host, bound_port)
-        }
-
         let peers = TaskScope.new(manager, Deadline.none())
-        let app = self.router
-        let timeouts = self.timeouts
-        let max_body = self.max_body_bytes
-        let keep_alive = self.keep_alive
-
-        while true {
-            let next_conn = listener.accept_until(shutdown) catch err {
-                match err {
-                    HttpErr.Canceled => { break },
-                    _ => { continue },
-                }
-            }
-            let Some(move conn) = next_conn else { break }
-            peers.spawn(move || {
-                serve_connection(move conn, app, timeouts, max_body, keep_alive)
-            }) catch _ {
-            }
-        }
-
+        let result = self.admit(shutdown, peers)
+        if let Err(_) = result { shutdown.signal(Deadline.after(self.drain_timeout)) }
         shutdown.wait_drained() catch {}
         peers.join() catch {}
         peers.destroy()
@@ -241,6 +263,57 @@ impl WebServer {
         sig_scope.join() catch {}
         sig_scope.destroy()
 
+        return result
+    }
+
+    fn admit(self, shutdown: ServerShutdown, peers: TaskScope) -> Result[void, HttpErr] {
+        let limits = HttpLimits { body_bytes: self.effective_wire_limit() }
+        let app = self.router
+        let timeouts = self.timeouts
+        let max_body = self.max_body_bytes
+        let keep_alive = self.keep_alive
+
+        if let Some(identity) = self.tls_config {
+            let config = identity.prepare()?
+            defer config.destroy()
+            let h2 = identity.h2
+            let mut listener = TcpListener.bind(self.host, self.port) catch err {
+                return Err(HttpErr.Network(err))
+            }
+            defer listener.close()
+            if let Some(hook) = self.ready_hook { hook(self.host, listener.port) }
+            while true {
+                let peer = next_tls_peer(shutdown, listener.fd)?
+                if peer == 0 { break }
+                // Each handshake owns a reference until the worker exits.
+                let shared = config.share()
+                peers.spawn(move || {
+                    defer shared.destroy()
+                    accept_secure(peer, shared, h2, limits, app, timeouts, max_body, keep_alive)
+                }) catch {
+                    shared.destroy()
+                    unsafe { keel_http_peer_close(peer) }
+                }
+            }
+            return Ok(void)
+        }
+
+        let mut listener = HttpServer.bind(self.host, self.port)?
+        listener = listener.with_limits(limits)
+        defer listener.close()
+        if let Some(hook) = self.ready_hook { hook(self.host, listener.port()) }
+        while true {
+            let next = listener.accept_until(shutdown) catch err {
+                match err {
+                    HttpErr.Canceled => { break },
+                    _ => { return Err(err) },
+                }
+            }
+            let Some(move conn) = next else { break }
+            peers.spawn(move || {
+                serve_connection(move conn, app, limits, timeouts, max_body, keep_alive, "")
+            }) catch {}
+        }
         return Ok(void)
     }
 }
