@@ -31,7 +31,7 @@ fn main() -> i64 {
         stream.push(SseEvent.named("update", "hello")) catch {}
         stream.push_data("world") catch {}
     })
-    let mut server = WebServer.new(app).bind("127.0.0.1", builtin.truncate[u16](port)).with_wire_max_body(80000)
+    let mut server = WebServer.new(app).bind("127.0.0.1", builtin.truncate[u16](port)).with_max_body(68000).with_wire_max_body(80000)
     if let Some(cert) = env_get("WEB_CERT") {
         let mut config = TlsConfig.new(cert, env_get("WEB_KEY") ?? "")
         if let Some(ca) = env_get("WEB_CA") { config = config.with_client_ca(ca) }

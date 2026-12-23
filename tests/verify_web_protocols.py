@@ -52,6 +52,19 @@ def request(port, path, **headers):
 
 def plain(port, compressed):
     assert request(port, "/")[2] == b"none"
+    for size, media, detail in [
+        (68001, "application/octet-stream", b"server limit"),
+        (68001, "multipart/form-data; boundary=x", b"server limit"),
+        (70001, "text/plain", b"limit of 70000 bytes"),
+    ]:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            conn.request("POST", "/", b"x" * size, {
+                "Content-Type": media, "X-Request-Id": "large", "Origin": "https://example.test",
+            })
+            response = conn.getresponse()
+            assert response.status == 413 and detail in response.read()
+            assert response.headers["X-Request-Id"] == "large"
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
         conn.request("GET", "/assets/big.bin")
         assert conn.getresponse().read() == b"\x00\xff" * 50000

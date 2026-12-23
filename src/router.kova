@@ -401,13 +401,24 @@ impl Router {
     }
 
     fn dispatch(self, ctx: Ctx, leases: StreamLeases) -> Response {
+        return self.dispatch_with_terminal(ctx, leases, None)
+    }
+
+    fn reject_oversized(self, ctx: Ctx) -> Response {
+        let reject: Handler = |_ctx: Ctx| -> Response {
+            return Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
+        }
+        return self.dispatch_with_terminal(ctx, None, Some(Endpoint.Plain(reject)))
+    }
+
+    fn dispatch_with_terminal(self, ctx: Ctx, leases: StreamLeases, rejection: Option[Endpoint]) -> Response {
         let global_len = self.global_mw_len()
         let router_copy = self
         let terminal: Handler = |req_ctx: Ctx| -> Response {
-            return router_copy.dispatch_matched(req_ctx, leases)
+            return router_copy.dispatch_matched(req_ctx, leases, rejection)
         }
         if global_len == 0 {
-            return self.dispatch_matched(ctx, leases)
+            return self.dispatch_matched(ctx, leases, rejection)
         }
         let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
             return router_copy.global_mw_at(idx)
@@ -415,10 +426,11 @@ impl Router {
         return run_pipeline(global_len, fetch, Endpoint.Plain(terminal), ctx, leases)
     }
 
-    fn dispatch_matched(self, ctx: Ctx, leases: StreamLeases) -> Response {
+    fn dispatch_matched(self, ctx: Ctx, leases: StreamLeases, rejection: Option[Endpoint]) -> Response {
         let lookup = self.lookup(ctx.method_kind(), ctx.path())
 
         if lookup.matched_index < 0 {
+            if let Some(reject) = rejection { return reject.run(ctx) }
             if lookup.allowed_mask != 0 {
                 let allow = format_allow_header(lookup.allowed_mask)
                 return Response.error(WebError.MethodNotAllowed(
@@ -432,15 +444,16 @@ impl Router {
 
         let entry = self.route_at(lookup.matched_index)
         let routed_ctx = ctx.with_params(RouteParams.from_match(lookup.pattern, ctx.path()))
+        let terminal = rejection ?? entry.handler
         if entry.mw_len == 0 {
-            return entry.handler.run(routed_ctx)
+            return terminal.run(routed_ctx)
         }
         let router_copy = self
         let start = entry.mw_start
         let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
             return router_copy.group_mw_at(start + idx)
         }
-        return run_pipeline(entry.mw_len, fetch, entry.handler, routed_ctx, leases)
+        return run_pipeline(entry.mw_len, fetch, terminal, routed_ctx, leases)
     }
 
     fn append_group_middleware(self, prev_start: i64, prev_len: i64, mw: Middleware) -> (i64, i64) {

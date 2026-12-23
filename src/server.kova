@@ -71,12 +71,13 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
         let mut leases = Vec[PermitLease].new()
         defer leases.drop()
         let held = Some(unsafe { builtin.ptr_cast[*mut Vec[PermitLease]](&leases) })
+        let mut reuse = keep_alive && !upload
         let resp = if upload {
             let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
                 .with_alpn(alpn).with_upload(request.body, max_body_bytes)
             if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
             if ctx.body_len() > max_body_bytes {
-                Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
+                app.reject_oversized(ctx)
             } else {
                 app.dispatch(ctx, held)
             }
@@ -87,22 +88,26 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
                 if count == 0 { break }
             }
             if body.len() > max_body_bytes {
-                let mut error = Response.error(WebError.PayloadTooLarge("request body exceeds server limit")).into_http_response()
-                defer error.body.drop()
-                conn.respond(mut error, false) catch {}
-                return
+                // The reader may still contain an unread suffix.
+                reuse = false
+                let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
+                    .with_alpn(alpn)
+                if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
+                ctx.raw_body_len = body.len()
+                ctx.body_is_utf8 = false
+                body.drop()
+                app.reject_oversized(ctx)
+            } else {
+                let owned = HttpRequest { method: request.method, path: request.path, query: request.query,
+                    headers: request.headers, body: move body, peer: request.peer }
+                app.dispatch(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn), held)
             }
-            let owned = HttpRequest { method: request.method, path: request.path, query: request.query,
-                headers: request.headers, body: move body, peer: request.peer }
-            app.dispatch(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn), held)
         }
 
         if let Some(action) = resp.stream {
             serve_stream(move conn, action, resp, max_body_bytes)
             return
         }
-        // A multipart handler can return before draining its input.
-        let reuse = keep_alive && !upload
         let mut wire_resp = resp.into_http_response()
         // std.http applies one limit to both directions. A validated file may
         // exceed the request budget. Restore the inbound cap before reuse.
