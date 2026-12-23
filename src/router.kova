@@ -5,6 +5,7 @@ package web
 
 import streams
 
+import std.sync.{Mutex}
 import std.collections.{Vec}
 import std.http.types.{HttpMethod, HttpRequest}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
@@ -24,6 +25,9 @@ struct RouteEntry {
 }
 
 struct RouterCore {
+    // Serialize builder mutations. The suspending lock also makes Kova 0.5
+    // generate callback adapters for synchronous handlers in client packages.
+    registration: Mutex[bool],
     routes: Vec[RouteEntry],
     global_mws: Vec[Middleware],
     group_mws: Vec[Middleware],
@@ -194,6 +198,9 @@ impl Router {
         let p = router_core_ptr(addr)
         unsafe {
             *p = RouterCore {
+    // Serialize builder mutations. The suspending lock also makes Kova 0.5
+    // generate callback adapters for synchronous handlers in client packages.
+                registration: Mutex[bool].new(false),
                 routes: Vec[RouteEntry].new(),
                 global_mws: Vec[Middleware].new(),
                 group_mws: Vec[Middleware].new(),
@@ -219,6 +226,9 @@ impl Router {
     /// Registers a global middleware executed around every request (in registration order).
     pub fn use_middleware(self, mw: Middleware) -> Router {
         let p = router_core_ptr(self.addr)
+        let lock = unsafe { (*p).registration }
+        let guard = lock.lock()
+        defer guard.drop()
         unsafe { (*p).global_mws.push(mw) }
         return self
     }
@@ -245,16 +255,7 @@ impl Router {
 
     fn endpoint(self, method: HttpMethod, pattern: String, handler: Endpoint) -> Router {
         let full = join_route_path("", pattern)
-        let p = router_core_ptr(self.addr)
-        unsafe {
-            (*p).routes.push(RouteEntry {
-                method: method,
-                pattern: full,
-                handler: handler,
-                mw_start: 0,
-                mw_len: 0,
-            })
-        }
+        self.add_grouped_route(method, full, handler, 0, 0)
         return self
     }
 
@@ -415,6 +416,9 @@ impl Router {
 
     fn append_group_middleware(self, prev_start: i64, prev_len: i64, mw: Middleware) -> (i64, i64) {
         let p = router_core_ptr(self.addr)
+        let lock = unsafe { (*p).registration }
+        let guard = lock.lock()
+        defer guard.drop()
         let new_start = unsafe { (*p).group_mws.len() }
         let mut i = 0
         while i < prev_len {
@@ -429,6 +433,9 @@ impl Router {
     fn add_grouped_route(self, method: HttpMethod, full_pattern: String, handler: Endpoint,
         mw_start: i64, mw_len: i64) -> void {
         let p = router_core_ptr(self.addr)
+        let lock = unsafe { (*p).registration }
+        let guard = lock.lock()
+        defer guard.drop()
         unsafe {
             (*p).routes.push(RouteEntry {
                 method: method,
@@ -446,6 +453,7 @@ impl Router {
         if self.base == 0 { return }
         let p = router_core_ptr(self.addr)
         unsafe {
+            (*p).registration.destroy()
             (*p).routes.drop()
             (*p).global_mws.drop()
             (*p).group_mws.drop()
