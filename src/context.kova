@@ -452,6 +452,10 @@ fn hex_nibble(ch: i64) -> i64 {
 }
 
 fn decode_query_component(text: String) -> Option[String] {
+    return decode_component(text, true)
+}
+
+fn decode_component(text: String, plus_is_space: bool) -> Option[String] {
     if !contains(text, "%") && !contains(text, "+") {
         return Some(text)
     }
@@ -468,7 +472,7 @@ fn decode_query_component(text: String) -> Option[String] {
             if hi < 0 || lo < 0 { return None }
             ch = hi * 16 + lo
             pos += 2
-        } else if ch == 43 {
+        } else if plus_is_space && ch == 43 {
             ch = 32
         }
         if ch == 0 { return None }

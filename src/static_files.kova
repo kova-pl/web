@@ -53,7 +53,7 @@ fn mime(path: String) -> String {
 }
 
 fn quality(header: String, coding: String) -> f64 {
-    let mut wildcard = 0.0
+    let mut wildcard = -1.0
     let mut items = split(to_lower(header), ",")
     while let Some(item) = items.next() {
         let mut name = trim(item.value)
@@ -68,6 +68,8 @@ fn quality(header: String, coding: String) -> f64 {
         if name == coding || (name == "brotli" && coding == "br") { return q }
         if name == "*" { wildcard = q }
     }
+    // Identity is an implicit fallback unless excluded by identity or *.
+    if coding == "identity" && wildcard != 0.0 { return -1.0 }
     return wildcard
 }
 
@@ -142,9 +144,10 @@ impl StaticFiles {
     pub fn serve(self, ctx: Ctx, relative: String) -> Response {
         let cfg = self.config
         let missing = Response.text(404, "Not Found")
-        if !safe_relative(relative) { return missing }
-        let index = relative == "" || ends_with(relative, "/")
-        let path = if index { relative + cfg.index_file } else { relative }
+        let Some(decoded) = decode_component(relative, false) else { return missing }
+        if !safe_relative(decoded) { return missing }
+        let index = decoded == "" || ends_with(decoded, "/")
+        let path = if index { decoded + cfg.index_file } else { decoded }
         if !safe_relative(path) || path == "" { return missing }
         let root = canonicalize(cfg.root) catch { return missing }
         let fs = OsFs.open(root) catch { return missing }
@@ -152,10 +155,12 @@ impl StaticFiles {
         let Some(move data) = read_static(fs, root, path, cfg.max_file_bytes) else { return missing }
         defer data.drop()
         let header = ctx.header("accept-encoding") ?? ""
+        let identity = quality(header, "identity")
         let mut z = quality(header, "zstd")
         let mut b = quality(header, "br")
         let mut g = quality(header, "gzip")
         while z > 0.0 || b > 0.0 || g > 0.0 {
+            if identity > z && identity > b && identity > g { break }
             let coding = if z >= b && z >= g { "zstd" } else if b >= g { "br" } else { "gzip" }
             let ext = if coding == "zstd" { ".zst" } else if coding == "br" { ".br" } else { ".gz" }
             if cfg.precompressed {
@@ -171,6 +176,9 @@ impl StaticFiles {
                 }
             }
             if coding == "zstd" { z = 0.0 } else if coding == "br" { b = 0.0 } else { g = 0.0 }
+        }
+        if identity == 0.0 {
+            return Response.text(406, "No acceptable encoding").with_header("Vary", "Accept-Encoding")
         }
         return file_response(ctx, path, data, "", cfg.max_age)
     }
