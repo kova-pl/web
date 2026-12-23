@@ -6,6 +6,8 @@
 package web
 
 import std.bytes.{Bytes}
+import std.http.wire.{HttpBodyReader}
+import multipart
 import std.json.{JsonBuilder, JsonDecodeErr}
 import std.fmt.{fmt_i64}
 import std.http.types.{HttpMethod, HttpRequest, HttpResponse}
@@ -512,6 +514,8 @@ impl StateBag {
 /// Per-request execution context wrapping request metadata, body, extracted `RouteParams`,
 /// parsed `QueryMap`, request ID, deadline, and per-request typed/string state.
 pub struct Ctx {
+    incoming: Option[HttpBodyReader] = None,
+    upload_limit: i64 = -1,
     negotiated: String = "",
     pub raw_method: String,
     pub raw_path: String,
@@ -529,6 +533,23 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    fn with_upload(mut self, reader: HttpBodyReader, limit: i64) -> Ctx {
+        self.incoming = Some(reader)
+        self.upload_limit = limit
+        self.raw_body_len = parse_i64(self.header("content-length") ?? "0") ?? 0
+        self.body_is_utf8 = false
+        return self
+    }
+
+    /// Consume the live body once, within the request handler.
+    pub fn multipart(self, limits: MultipartLimits) -> Result[MultipartParser, MultipartError] {
+        let mut bound = limits
+        if self.upload_limit >= 0 && self.upload_limit < bound.max_total_bytes {
+            bound.max_total_bytes = self.upload_limit
+        }
+        return MultipartParser.open(self.header("content-type") ?? "", self.incoming, self.body_utf8, bound)
+    }
+
     pub fn with_alpn(mut self, protocol: String) -> Ctx {
         self.negotiated = protocol
         return self
@@ -566,6 +587,7 @@ impl Ctx {
             started_ns: monotonic_now_ns(),
             deadline_ns: 0,
             state_bag: StateBag.empty(),
+            upload_limit: -1,
         }
     }
 
@@ -586,6 +608,7 @@ impl Ctx {
             started_ns: monotonic_now_ns(),
             deadline_ns: 0,
             state_bag: StateBag.empty(),
+            upload_limit: -1,
         }
     }
 

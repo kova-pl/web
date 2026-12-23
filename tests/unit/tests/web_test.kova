@@ -12,6 +12,7 @@ import std.time.{Duration}
 import std.tls.{TlsStream}
 import std.validate.{validate, Validate, ValidationErrors}
 import web.{
+    MultipartLimits, MultipartError,
     AccessLog, AccessLogEntry, BodyLimit, ConcurrencyLimiter, Cors, Ctx, JsonBody, Next,
     Recovery, RequestId, Response, RouteParams, Router, Timeout, TlsConfig, WebError,
 }
@@ -479,4 +480,36 @@ fn test_tls_config() {
     assert_msg(both.client_ca == Some("ca.pem") && byte_len(both.alpn()) == 12, "mTLS and h2")
     let mut ctx = Ctx.test_request("GET", "/", "", "", "")
     assert_msg(ctx.alpn() == None && ctx.with_alpn("http/1.1").alpn() == Some("http/1.1"), "ALPN")
+}
+
+@test("multipart preserves false delimiters and enforces all three bounds")
+fn test_multipart() {
+    let raw = "--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b\"\r\nContent-Type: text/plain\r\n\r\na\r\n--xyz!b\r\n--xyz\r\nContent-Disposition: form-data; name=second\r\n\r\n\r\n--xyz--\r\n"
+    let ctx = Ctx.test_request("POST", "/", "", "Content-Type: multipart/form-data; boundary=\"xyz\"", raw)
+    let mut parser = ctx.multipart(MultipartLimits {}) catch { assert_msg(false, "open")
+        return }
+    let part = parser.next_part() catch { assert_msg(false, "part")
+        return }
+    let Some(first) = part else { assert_msg(false, "missing")
+        return }
+    assert_msg(first.name == "file" && first.filename == Some("a;b") && first.content_type == Some("text/plain"), "metadata")
+    let chunk = parser.read_chunk() catch { assert_msg(false, "read")
+        return }
+    let Some(move data) = chunk else { assert_msg(false, "empty")
+        return }
+    assert_msg((data.to_str() catch { "" }) == "a\r\n--xyz!b", "false delimiter")
+    data.drop()
+    assert_msg(match parser.next_part() { Ok(Some(_)) => true, _ => false }, "second")
+    assert_msg(match parser.read_chunk() { Ok(None) => true, _ => false }, "empty part")
+    assert_msg(match parser.next_part() { Ok(None) => true, _ => false }, "end")
+    let mut small = ctx.multipart(MultipartLimits { max_part_bytes: 2 }) catch { assert_msg(false, "open")
+        return }
+    let _ = small.next_part()
+    assert_msg(match small.read_chunk() { Err(MultipartError.TooLarge) => true, _ => false }, "part bound")
+    let mut none = ctx.multipart(MultipartLimits { max_parts: 0 }) catch { assert_msg(false, "open")
+        return }
+    assert_msg(match none.next_part() { Err(MultipartError.TooManyParts) => true, _ => false }, "count bound")
+    assert_msg(match ctx.multipart(MultipartLimits { max_total_bytes: 10 }) {
+        Err(MultipartError.TooLarge) => true, _ => false,
+    }, "total bound")
 }

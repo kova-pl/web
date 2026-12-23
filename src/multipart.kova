@@ -1,0 +1,189 @@
+//! Pull one part at a time. Drain read_chunk to None before calling next_part.
+package web
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.http.server.{header_value}
+import std.http.wire.{HttpBodyReader}
+import std.text.{byte_at, byte_len, byte_slice, split_once, to_lower, trim}
+
+pub struct MultipartLimits {
+    pub max_part_bytes: i64 = 8388608,
+    pub max_parts: i64 = 64,
+    pub max_total_bytes: i64 = 16777216,
+}
+
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: Option[String],
+    pub content_type: Option[String],
+    pub headers: String,
+}
+
+pub enum MultipartError {
+    Malformed,
+    TooLarge,
+    TooManyParts,
+    PartNotDrained,
+    ReadFailed,
+}
+
+fn media_type(value: String) -> String {
+    if let Some(pair) = split_once(value, ";") { return to_lower(trim(pair.0)) }
+    return to_lower(trim(value))
+}
+
+// Quoted parameters may contain semicolons. Reject unterminated strings.
+fn parameter(value: String, key: String) -> Option[String] {
+    let mut start = 0
+    let mut quoted = false
+    let mut i = 0
+    while i <= byte_len(value) {
+        let ch = if i == byte_len(value) { 59 } else { byte_at(value, i) }
+        if ch == 34 { quoted = !quoted }
+        if ch == 59 && !quoted {
+            if let Some(pair) = split_once(byte_slice(value, start, i), "=") {
+                if to_lower(trim(pair.0)) == key {
+                    let v = trim(pair.1)
+                    let n = byte_len(v)
+                    if n >= 2 && byte_at(v, 0) == 34 && byte_at(v, n - 1) == 34 {
+                        return Some(byte_slice(v, 1, n - 1))
+                    }
+                    return Some(v)
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return None
+}
+
+pub struct MultipartParser {
+    reader: Option[HttpBodyReader],
+    buffer: Bytes,
+    pos: i64,
+    marker: String,
+    limits: MultipartLimits,
+    total: i64,
+    parts: i64,
+    part_bytes: i64,
+    active: bool,
+    finished: bool,
+    eof: bool,
+}
+
+impl MultipartParser {
+    pub fn open(content_type: String, reader: Option[HttpBodyReader], body: String,
+        limits: MultipartLimits) -> Result[MultipartParser, MultipartError] {
+        if media_type(content_type) != "multipart/form-data" { return Err(MultipartError.Malformed) }
+        let Some(boundary) = parameter(content_type, "boundary") else { return Err(MultipartError.Malformed) }
+        let n = byte_len(boundary)
+        if n < 1 || n > 70 { return Err(MultipartError.Malformed) }
+        let mut i = 0
+        while i < n {
+            let ch = byte_at(boundary, i)
+            if ch < 32 || ch > 126 { return Err(MultipartError.Malformed) }
+            i += 1
+        }
+        if byte_len(body) > limits.max_total_bytes { return Err(MultipartError.TooLarge) }
+        let buffer = Bytes.from_str(body) catch { return Err(MultipartError.ReadFailed) }
+        return Ok(MultipartParser {
+            reader: reader, buffer: move buffer, pos: 0, marker: "\r\n--" + boundary,
+            limits: limits, total: byte_len(body), parts: 0, part_bytes: 0,
+            active: false, finished: false, eof: false,
+        })
+    }
+
+    // Only the possible delimiter prefix survives a refill.
+    fn ensure(mut self, count: i64) -> Result[bool, MultipartError] {
+        while self.buffer.len() - self.pos < count && !self.eof {
+            let Some(mut source) = self.reader else { self.eof = true
+                break }
+            if self.pos > 0 {
+                let rest = self.buffer.slice_copy(self.pos, self.buffer.len()) catch { return Err(MultipartError.ReadFailed) }
+                self.buffer = move rest
+                self.pos = 0
+            }
+            let n = source.read_block(mut self.buffer, ByteSize.b(8192)) catch { return Err(MultipartError.ReadFailed) }
+            self.reader = Some(source)
+            if n == 0 { self.eof = true }
+            if n > self.limits.max_total_bytes - self.total { return Err(MultipartError.TooLarge) }
+            self.total += n
+        }
+        return Ok(self.buffer.len() - self.pos >= count)
+    }
+
+    fn matches(self, offset: i64, text: String) -> bool {
+        let mut i = 0
+        while i < byte_len(text) {
+            if self.buffer.at(self.pos + offset + i) != Some(builtin.truncate[u8](byte_at(text, i))) { return false }
+            i += 1
+        }
+        return true
+    }
+
+    fn delimiter(mut self, initial: bool) -> Result[bool, MultipartError] {
+        let tag = if initial { byte_slice(self.marker, 2, byte_len(self.marker)) } else { self.marker }
+        let n = byte_len(tag)
+        if !(self.ensure(n + 2)?) || !self.matches(0, tag) { return Ok(false) }
+        if self.matches(n, "--") {
+            self.pos += n + 2
+            if self.ensure(1)? {
+                if !(self.ensure(2)?) || !self.matches(0, "\r\n") { return Err(MultipartError.Malformed) }
+                self.pos += 2
+                if self.ensure(1)? { return Err(MultipartError.Malformed) }
+            }
+            self.finished = true
+        } else if self.matches(n, "\r\n") {
+            self.pos += n + 2
+        } else { return Ok(false) }
+        self.active = false
+        return Ok(true)
+    }
+
+    pub fn next_part(mut self) -> Result[Option[MultipartPart], MultipartError] {
+        if self.active { return Err(MultipartError.PartNotDrained) }
+        if self.parts == 0 && !self.finished {
+            if !(self.delimiter(true)?) { return Err(MultipartError.Malformed) }
+        }
+        if self.finished { return Ok(None) }
+        if self.parts >= self.limits.max_parts { return Err(MultipartError.TooManyParts) }
+        let mut raw = Bytes.new()
+        defer raw.drop()
+        while true {
+            if !(self.ensure(4)?) { return Err(MultipartError.Malformed) }
+            if self.matches(0, "\r\n\r\n") { self.pos += 4
+                break }
+            if raw.len() >= 16384 { return Err(MultipartError.TooLarge) }
+            raw.push_byte(self.buffer.at(self.pos) ?? 0) catch { return Err(MultipartError.ReadFailed) }
+            self.pos += 1
+        }
+        let headers = raw.to_str() catch { return Err(MultipartError.Malformed) }
+        let disp = header_value(headers, "content-disposition") ?? ""
+        if media_type(disp) != "form-data" { return Err(MultipartError.Malformed) }
+        let Some(name) = parameter(disp, "name") else { return Err(MultipartError.Malformed) }
+        self.parts += 1
+        self.part_bytes = 0
+        self.active = true
+        return Ok(Some(MultipartPart { name: name, filename: parameter(disp, "filename"),
+            content_type: header_value(headers, "content-type"), headers: headers }))
+    }
+
+    /// Returns at most 8192 binary bytes. None marks the end of this part.
+    pub fn read_chunk(mut self) -> Result[Option[Bytes], MultipartError] {
+        if !self.active { return Ok(None) }
+        let mut out = Bytes.new()
+        while out.len() < 8192 {
+            if !(self.ensure(1)?) { return Err(MultipartError.Malformed) }
+            let ch = self.buffer.at(self.pos) ?? 0
+            if ch == 13 && (self.delimiter(false)?) { break }
+            if self.part_bytes >= self.limits.max_part_bytes { return Err(MultipartError.TooLarge) }
+            out.push_byte(ch) catch { return Err(MultipartError.ReadFailed) }
+            self.part_bytes += 1
+            self.pos += 1
+        }
+        if out.len() == 0 { return Ok(None) }
+        return Ok(Some(move out))
+    }
+}

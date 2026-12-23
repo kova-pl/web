@@ -10,6 +10,11 @@ import std.http.server.{ServerShutdown}
 import std.signal.{ShutdownSignal}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline, Duration}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.http.server.{header_value}
+import std.http.types.{HttpRequest}
+import multipart
 import tls
 import std.tls.{SharedTlsServerConfig}
 import context
@@ -49,7 +54,7 @@ fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTim
         let readable = conn.wait_readable() catch { return }
         if !readable { return }
 
-        let next = conn.next_request() catch err {
+        let next = conn.next_request_stream() catch err {
             match err {
                 HttpErr.MessageTooLarge => {
                     let mut too_large = Response.error(
@@ -62,25 +67,41 @@ fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTim
             }
             return
         }
-        let Some(move request) = next else { return }
-        let body_len = request.body.len()
-        let resp = if max_body_bytes >= 0 && body_len > max_body_bytes {
-            let candidate = app.handle_ctx(Ctx.from_request(move request, RouteParams.empty()).with_alpn(alpn))
-            if candidate.status == 413 {
-                candidate
-            } else {
+        let Some(mut request) = next else { return }
+        let upload = media_type(header_value(request.headers, "content-type") ?? "") == "multipart/form-data"
+        let resp = if upload {
+            let ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
+                .with_alpn(alpn).with_upload(request.body, max_body_bytes)
+            if ctx.body_len() > max_body_bytes {
                 Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
+            } else {
+                app.handle_ctx(ctx)
             }
         } else {
-            app.handle_ctx(Ctx.from_request(move request, RouteParams.empty()).with_alpn(alpn))
+            let mut body = Bytes.new()
+            while body.len() <= max_body_bytes {
+                let count = request.body.read_block(mut body, ByteSize.b(16384)) catch { return }
+                if count == 0 { break }
+            }
+            if body.len() > max_body_bytes {
+                let mut error = Response.error(WebError.PayloadTooLarge("request body exceeds server limit")).into_http_response()
+                defer error.body.drop()
+                conn.respond(mut error, false) catch {}
+                return
+            }
+            let owned = HttpRequest { method: request.method, path: request.path, query: request.query,
+                headers: request.headers, body: move body, peer: request.peer }
+            app.handle_ctx(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn))
         }
 
+        // A multipart handler can return before draining its input.
+        let reuse = keep_alive && !upload
         let mut wire_resp = resp.into_http_response()
-        let send_res = conn.respond(mut wire_resp, keep_alive)
+        let send_res = conn.respond(mut wire_resp, reuse)
         wire_resp.body.drop()
         send_res catch { return }
 
-        if !keep_alive {
+        if !reuse {
             return
         }
     }

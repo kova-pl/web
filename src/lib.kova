@@ -11,6 +11,7 @@
 package web
 
 import context.{Response}
+import multipart.{MultipartParser, MultipartPart, MultipartError, MultipartLimits}
 import middleware.{AccessLog, Recovery, RequestId}
 import router.{Router}
 import server.{WebServer}
