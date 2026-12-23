@@ -1,0 +1,52 @@
+package live
+
+import std.text.{parse_i64}
+import std.tls.{TlsStream}
+import std.fmt.{fmt_i64}
+import web.{Router, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
+import std.process.{env_get}
+import std.http.sse.{SseStream, SseEvent}
+
+@io
+fn main() -> i64 {
+    let app = Router.new()
+    defer app.destroy()
+    let port = parse_i64(env_get("WEB_PORT") ?? "") ?? 0
+    let _ = app.get("/", |ctx: Ctx| -> Response {
+        return Response.ok_text(ctx.alpn() ?? "none")
+    })
+    let _ = app.post("/", upload)
+    let _ = app.static_files("/assets", StaticConfig { root: "assets", dynamic: true })
+    let _ = app.ws("/chat", |_ctx: Ctx, mut socket: WsConn| -> void {
+        let frame = socket.read_frame() catch { return }
+        socket.write_frame(move frame) catch {}
+    })
+    let _ = app.sse("/events", |_ctx: Ctx, mut stream: SseStream| -> void {
+        stream.push(SseEvent.named("update", "hello")) catch {}
+        stream.push_data("world") catch {}
+    })
+    let mut server = WebServer.new(app).bind("127.0.0.1", builtin.truncate[u16](port))
+    if let Some(cert) = env_get("WEB_CERT") {
+        let mut config = TlsConfig.new(cert, env_get("WEB_KEY") ?? "")
+        if let Some(ca) = env_get("WEB_CA") { config = config.with_client_ca(ca) }
+        config = config.with_h2(|stream: TlsStream| -> void {
+            let _ = stream.send("h2 selected")
+        })
+        server = server.with_tls(config)
+    }
+    server.serve() catch { return 1 }
+    return 0
+}
+
+fn upload(ctx: Ctx) -> Response {
+    let mut parser = ctx.multipart(MultipartLimits {}) catch { return Response.text(400, "open") }
+    let _ = parser.next_part() catch { return Response.text(400, "part") }
+    let mut n = 0
+    while true {
+        let chunk = parser.read_chunk() catch { return Response.text(400, "read") }
+        let Some(move data) = chunk else { break }
+        n += data.len()
+        data.drop()
+    }
+    return Response.ok_text(fmt_i64(n))
+}
