@@ -1,0 +1,89 @@
+//! In-process client borrowing a Router and optionally a shared VirtualClock.
+package web
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.text.{byte_len, byte_slice, find_byte_offset}
+import std.json.{JsonDecodeErr}
+import router
+import context
+
+pub struct TestApp {
+    router: Router,
+    clock: Option[VirtualClock] = None,
+}
+
+impl TestApp {
+    pub fn new(router: Router) -> TestApp {
+        return TestApp { router: router }
+    }
+
+    pub fn with_clock(mut self, clock: VirtualClock) -> TestApp {
+        self.clock = Some(clock)
+        return self
+    }
+
+    pub fn request(self, method: String, target: String) -> TestRequest {
+        return TestRequest { app: self, method: method, target: target }
+    }
+
+    pub fn get(self, path: String) -> TestRequest { return self.request("GET", path) }
+    pub fn post(self, path: String) -> TestRequest { return self.request("POST", path) }
+}
+
+pub struct TestRequest {
+    app: TestApp,
+    method: String,
+    target: String,
+    headers: String = "",
+    data: Option[ByteString] = None,
+}
+
+impl TestRequest {
+    pub fn header(mut self, name: String, value: String) -> TestRequest {
+        assert_msg(web_is_valid_header_name(name) && web_is_valid_header_value(value), "invalid header")
+        self.headers = self.headers + name + ": " + value + "\r\n"
+        return self
+    }
+
+    pub fn json(mut self, body: String) -> TestRequest {
+        self.data = Some(ByteString.from_str(body))
+        return self.header("Content-Type", "application/json")
+    }
+
+    pub fn bytes(mut self, body: Bytes) -> TestRequest {
+        self.data = Some(ByteString.from_bytes(body))
+        return self
+    }
+
+    @io
+    pub fn send(self) -> TestResponse {
+        let n = byte_len(self.target)
+        let end = find_byte_offset(self.target, "?", 0) ?? n
+        let query = if end < n { byte_slice(self.target, end + 1, n) } else { "" }
+        let mut ctx = Ctx.test_request(self.method, byte_slice(self.target, 0, end), query, self.headers, "")
+        if let Some(data) = self.data {
+            let text = data.as_text()
+            ctx.raw_body_len = data.len()
+            ctx.body_is_utf8 = text != None
+            ctx.body_utf8 = text ?? ""
+        }
+        if let Some(clock) = self.app.clock { ctx = ctx.with_clock(clock) }
+        let r = self.app.router.handle_ctx(ctx)
+        return TestResponse { status: r.status, headers: "Content-Type: " + r.content_type + "\r\n" + r.headers,
+            body: r.body, binary: r.binary }
+    }
+}
+
+pub struct TestResponse {
+    pub status: u16,
+    pub headers: String,
+    pub body: String,
+    pub binary: Option[ByteString],
+}
+
+impl TestResponse {
+    pub fn json[T: JsonBody](self) -> Result[T, JsonDecodeErr] {
+        return T.from_json_body(self.body)
+    }
+}

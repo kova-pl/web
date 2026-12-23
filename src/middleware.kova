@@ -447,10 +447,10 @@ impl Timeout {
         if budget_ns <= 0 {
             return Response.error(WebError.GatewayTimeout("request timed out"))
         }
-        let deadline_ns = monotonic_now_ns() + budget_ns
+        let deadline_ns = ctx.now_ns().saturating_add(budget_ns)
         let timed_ctx = ctx.with_deadline_ns(deadline_ns)
         let resp = next.run(timed_ctx)
-        if monotonic_now_ns() >= deadline_ns {
+        if timed_ctx.is_timed_out() {
             return Response.error(WebError.GatewayTimeout("request exceeded timeout deadline"))
         }
         return resp

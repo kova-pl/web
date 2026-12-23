@@ -7,6 +7,8 @@ package web
 
 import streams
 
+import std.sync.{Mutex}
+import std.time.{Duration, unix_now_secs}
 import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 import std.http.wire.{HttpBodyReader}
@@ -538,6 +540,7 @@ impl StateBag {
 /// Per-request execution context wrapping request metadata, body, extracted `RouteParams`,
 /// parsed `QueryMap`, request ID, deadline, and per-request typed/string state.
 pub struct Ctx {
+    clock: Option[VirtualClock] = None,
     incoming: Option[HttpBodyReader] = None,
     upload_limit: i64 = -1,
     negotiated: String = "",
@@ -556,7 +559,43 @@ pub struct Ctx {
     state_bag: StateBag,
 }
 
+/// Shared test timeline. Destroy once after all borrowers finish.
+pub struct VirtualClock {
+    epoch: i64,
+    ticks: Mutex[i64],
+}
+
+impl VirtualClock {
+    pub fn new(epoch_seconds: i64) -> VirtualClock {
+        return VirtualClock { epoch: epoch_seconds, ticks: Mutex[i64].new(0) }
+    }
+
+    pub fn advance(self, duration: Duration) -> void {
+        let delta = duration.as_ns()
+        assert_msg(delta >= 0, "clock cannot go backwards")
+        self.ticks.set(self.ticks.get().saturating_add(delta))
+    }
+
+    pub fn destroy(self) -> void { self.ticks.destroy() }
+}
+
 impl Ctx {
+    pub fn with_clock(mut self, clock: VirtualClock) -> Ctx {
+        self.clock = Some(clock)
+        self.started_ns = clock.ticks.get()
+        return self
+    }
+
+    pub fn now_ns(self) -> i64 {
+        if let Some(clock) = self.clock { return clock.ticks.get() }
+        return monotonic_now_ns()
+    }
+
+    pub fn unix_seconds(self) -> i64 {
+        if let Some(clock) = self.clock { return clock.epoch + clock.ticks.get() / 1000000000 }
+        return unix_now_secs()
+    }
+
     fn with_upload(mut self, reader: HttpBodyReader, limit: i64) -> Ctx {
         self.incoming = Some(reader)
         self.upload_limit = limit
@@ -817,13 +856,13 @@ impl Ctx {
     /// Returns true if a request timeout deadline was configured and has elapsed.
     @io
     pub fn is_timed_out(self) -> bool {
-        return self.deadline_ns > 0 && monotonic_now_ns() >= self.deadline_ns
+        return self.deadline_ns > 0 && self.now_ns() >= self.deadline_ns
     }
 
     /// Elapsed monotonic time since request creation, in microseconds.
     @io
     pub fn elapsed_us(self) -> i64 {
-        let delta = monotonic_now_ns() - self.started_ns
+        let delta = self.now_ns() - self.started_ns
         return if delta > 0 { delta / 1000 } else { 0 }
     }
 

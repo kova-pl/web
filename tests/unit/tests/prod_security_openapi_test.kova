@@ -1,0 +1,20 @@
+package web_unit_test
+
+import std.time.{Duration}
+import web.{Router, Ctx, Response, TestApp, Timeout, VirtualClock}
+
+@test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
+fn test_clock_pipeline() {
+    let clock = VirtualClock.new(100)
+    defer clock.destroy()
+    let r = Router.new()
+    defer r.destroy()
+    let _ = r.use_middleware(Timeout.new(Duration.from_secs(2)))
+    let _ = r.post("/a/:id", |ctx: Ctx| -> Response {
+        if ctx.header("slow") == Some("yes") { clock.advance(Duration.from_secs(2)) }
+        return Response.ok_text((ctx.param("id") ?? "") + ctx.query_or("q", "") + (ctx.body_text_raw() catch { "" }))
+    })
+    let app = TestApp.new(r).with_clock(clock)
+    assert_msg(app.post("/a/x?q=y").json("{}").send().body == "xy{}", "dispatch")
+    assert_msg(app.post("/a/x").header("slow", "yes").send().status == 504, "deadline")
+}
