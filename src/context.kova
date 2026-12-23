@@ -565,12 +565,21 @@ impl Ctx {
         return self
     }
 
+    fn limit_upload(self, limit: i64) -> Ctx {
+        let mut ctx = self
+        if ctx.upload_limit < 0 || limit < ctx.upload_limit {
+            ctx.upload_limit = limit
+        }
+        return ctx
+    }
+
     /// Consume the live body once, within the request handler.
     pub fn multipart(self, limits: MultipartLimits) -> Result[MultipartParser, MultipartError] {
         let mut bound = limits
         if self.upload_limit >= 0 && self.upload_limit < bound.max_total_bytes {
             bound.max_total_bytes = self.upload_limit
         }
+        if self.body_len() > bound.max_total_bytes { return Err(MultipartError.TooLarge) }
         return MultipartParser.open(self.header("content-type") ?? "", self.incoming, self.body_utf8, bound)
     }
 

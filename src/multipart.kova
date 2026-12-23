@@ -71,6 +71,7 @@ pub struct MultipartParser {
     active: bool,
     finished: bool,
     eof: bool,
+    exceeded: bool = false,
 }
 
 impl MultipartParser {
@@ -97,18 +98,29 @@ impl MultipartParser {
 
     // Only the possible delimiter prefix survives a refill.
     fn ensure(mut self, count: i64) -> Result[bool, MultipartError] {
+        if self.exceeded { return Err(MultipartError.TooLarge) }
         while self.buffer.len() - self.pos < count && !self.eof {
-            let Some(mut source) = self.reader else { self.eof = true
-                break }
+            let Some(mut source) = self.reader else {
+                self.eof = true
+                break
+            }
             if self.pos > 0 {
                 let rest = self.buffer.slice_copy(self.pos, self.buffer.len()) catch { return Err(MultipartError.ReadFailed) }
                 self.buffer = move rest
                 self.pos = 0
             }
-            let n = source.read_block(mut self.buffer, ByteSize.b(8192)) catch { return Err(MultipartError.ReadFailed) }
+            // Read at most one byte beyond the budget to distinguish EOF.
+            let left = self.limits.max_total_bytes - self.total
+            let cap = if left < 8192 { left + 1 } else { 8192 }
+            let n = source.read_block(mut self.buffer, ByteSize.b(builtin.to[u64](cap))) catch {
+                return Err(MultipartError.ReadFailed)
+            }
             self.reader = Some(source)
             if n == 0 { self.eof = true }
-            if n > self.limits.max_total_bytes - self.total { return Err(MultipartError.TooLarge) }
+            if n > left {
+                self.exceeded = true
+                return Err(MultipartError.TooLarge)
+            }
             self.total += n
         }
         return Ok(self.buffer.len() - self.pos >= count)
@@ -153,8 +165,10 @@ impl MultipartParser {
         defer raw.drop()
         while true {
             if !(self.ensure(4)?) { return Err(MultipartError.Malformed) }
-            if self.matches(0, "\r\n\r\n") { self.pos += 4
-                break }
+            if self.matches(0, "\r\n\r\n") {
+                self.pos += 4
+                break
+            }
             if raw.len() >= 16384 { return Err(MultipartError.TooLarge) }
             raw.push_byte(self.buffer.at(self.pos) ?? 0) catch { return Err(MultipartError.ReadFailed) }
             self.pos += 1

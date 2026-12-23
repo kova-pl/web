@@ -73,6 +73,12 @@ def plain(port, compressed):
         conn.request("POST", "/", chunks, {"Content-Type": "multipart/form-data; boundary=x"},
                      encode_chunked=True)
         assert conn.getresponse().read() == b"65537"
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+        chunks = iter([b'--x\r\nContent-Disposition: form-data; name="file"\r\n\r\n',
+                       b'a' * 70000, b'\r\n--x--\r\n'])
+        conn.request("POST", "/", chunks, {"Content-Type": "multipart/form-data; boundary=x"},
+                     encode_chunked=True)
+        assert conn.getresponse().status == 413
 
 
 def secure(port, cert, key):

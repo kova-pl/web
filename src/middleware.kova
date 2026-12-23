@@ -256,7 +256,7 @@ impl BodyLimit {
                 }
             }
         }
-        return next.run(ctx)
+        return next.run(ctx.limit_upload(limit))
     }
 }
 

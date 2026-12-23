@@ -3,7 +3,7 @@ package live
 import std.text.{parse_i64}
 import std.tls.{TlsStream}
 import std.fmt.{fmt_i64}
-import web.{Router, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
+import web.{Router, BodyLimit, MultipartError, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
 import std.process.{env_get}
 import std.http.sse.{SseStream, SseEvent}
 
@@ -11,6 +11,7 @@ import std.http.sse.{SseStream, SseEvent}
 fn main() -> i64 {
     let app = Router.new()
     defer app.destroy()
+    let _ = app.use_middleware(BodyLimit.new(70000))
     let port = parse_i64(env_get("WEB_PORT") ?? "") ?? 0
     let _ = app.get("/", |ctx: Ctx| -> Response {
         return Response.ok_text(ctx.alpn() ?? "none")
@@ -43,7 +44,12 @@ fn upload(ctx: Ctx) -> Response {
     let _ = parser.next_part() catch { return Response.text(400, "part") }
     let mut n = 0
     while true {
-        let chunk = parser.read_chunk() catch { return Response.text(400, "read") }
+        let chunk = parser.read_chunk() catch err {
+            return match err {
+                MultipartError.TooLarge => Response.text(413, "limit"),
+                _ => Response.text(400, "read"),
+            }
+        }
         let Some(move data) = chunk else { break }
         n += data.len()
         data.drop()
