@@ -39,9 +39,8 @@ fn template_path(pattern: String, named: bool) -> String {
         let s = segments[i]
         let shorthand = starts_with(s, ":") || starts_with(s, "*")
         let braced = starts_with(s, "{") && ends_with(s, "}") && byte_len(s) > 2
-        if !named && starts_with(s, "*") {
-            result = result + "/{*}"
-        } else if !named && (shorthand || braced) {
+        // OpenAPI renders wildcard and single-segment captures identically.
+        if !named && (shorthand || braced) {
             result = result + "/{}"
         } else if shorthand {
             result = result + "/{" + byte_slice(s, 1, byte_len(s)) + "}"
@@ -138,6 +137,8 @@ pub struct OpenApiBuilder {
 impl OpenApiBuilder {
     pub fn new(info: OpenApiInfo) -> OpenApiBuilder { return OpenApiBuilder { info: info } }
 
+    /// Equivalent templates share the first spelling and the first operation
+    /// per method. The Path Item lists omitted routes in x-kova-conflicts.
     pub fn build(self, app: Router) -> String {
         let mut b = JsonBuilder.new()
         defer b.close()
@@ -171,16 +172,36 @@ impl OpenApiBuilder {
                 let path = template_path(app.route_at(i).pattern, true)
                 b.begin_field_object(path)
                 b.field_raw("parameters", parameters(path))
+                let mut conflicts = Vec[i64].new()
+                defer conflicts.drop()
                 let mut mask = 0
                 j = i
                 while j < count {
                     let e = app.route_at(j)
                     let bit = method_bit(e.method)
-                    if e.method != HttpMethod.Connect && (mask & bit) == 0 && shapes[j] == shape {
-                        b.field_raw(to_lower(e.method.as_str()), operation(e.meta_info))
-                        mask = mask | bit
+                    if e.method != HttpMethod.Connect && shapes[j] == shape {
+                        if (mask & bit) == 0 {
+                            b.field_raw(to_lower(e.method.as_str()), operation(e.meta_info))
+                            mask = mask | bit
+                        } else {
+                            conflicts.push(j)
+                        }
                     }
                     j += 1
+                }
+                if conflicts.len() > 0 {
+                    b.begin_field_array("x-kova-conflicts")
+                    j = 0
+                    while j < conflicts.len() {
+                        let omitted = app.route_at(conflicts[j])
+                        b.begin_object()
+                        b.field_str("method", omitted.method.as_str())
+                        b.field_str("pattern", omitted.pattern)
+                        b.field_raw("operation", operation(omitted.meta_info))
+                        b.end_object()
+                        j += 1
+                    }
+                    b.end_array()
                 }
                 b.end_object()
             }

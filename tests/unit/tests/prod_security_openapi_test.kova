@@ -139,7 +139,7 @@ fn test_contract() {
     assert_msg(TestApp.new(r).get("/openapi.json").send().body == doc, "snapshot")
 }
 
-@test("OpenAPI retains wildcard and single-segment GET operations at the same depth")
+@test("OpenAPI diagnoses overlapping wildcard and single-segment GET operations")
 fn test_contract_wildcard_overlap() {
     let r = Router.new()
     defer r.destroy()
@@ -151,8 +151,9 @@ fn test_contract_wildcard_overlap() {
     assert_msg(app.get("/files/a").send().body == "file", "single segment")
     assert_msg(app.get("/files/a/b").send().body == "tree", "nested path")
     let doc = r.openapi_json(OpenApiInfo { title: "Files", version: "1" })
-    assert_msg(contains(doc, "/files/{rest}") && contains(doc, "\"operationId\":\"getTree\""), "wildcard")
-    assert_msg(contains(doc, "/files/{id}") && contains(doc, "\"operationId\":\"getFile\""), "parameter")
+    assert_msg(contains(doc, "\"/files/{rest}\":") && !contains(doc, "/files/{id}"), "one canonical path")
+    assert_msg(contains(doc, "\"get\":{\"operationId\":\"getTree\""), "first GET wins")
+    assert_msg(contains(doc, "\"x-kova-conflicts\":[{\"method\":\"GET\",\"pattern\":\"/files/:id\",\"operation\":{\"operationId\":\"getFile\""), "conflicting GET diagnosed")
 }
 
 pub struct ContractItem {
