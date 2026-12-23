@@ -10,6 +10,7 @@ import std.fmt.{fmt_i64}
 import std.text.{replace_all, parse_i64}
 import middleware
 import std.crypto.{ct_eq, hmac_sha256_hex}
+import std.http.server.{header_values}
 import std.net.address.{IpAddr, IpPrefix, AddrPort}
 import std.text.{byte_len, byte_slice, split_vec, split_once, trim, to_lower, starts_with, ends_with}
 
@@ -69,6 +70,7 @@ impl CsrfGuard {
 /// Comma-separated IP addresses and CIDRs. Invalid hops stop traversal.
 pub struct RealIp {
     trusted: String,
+    source: String = "",
 }
 
 fn forwarded_node(raw: String, standard: bool) -> Option[IpAddr] {
@@ -101,6 +103,13 @@ fn forwarded_node(raw: String, standard: bool) -> Option[IpAddr] {
 impl RealIp {
     pub fn new(trusted: String) -> Middleware { return Middleware.Proxy(RealIp { trusted: trusted }) }
 
+    /// Restrict input to the single header rewritten by the trusted edge.
+    pub fn from_header(trusted: String, name: String) -> Middleware {
+        let source = to_lower(name)
+        assert_msg(source == "x-forwarded-for" || source == "forwarded" || source == "x-real-ip", "unsupported proxy header")
+        return Middleware.Proxy(RealIp { trusted: trusted, source: source })
+    }
+
     fn trusts(self, ip: IpAddr) -> bool {
         let rules = split_vec(self.trusted, ",")
         defer rules.drop()
@@ -120,17 +129,30 @@ impl RealIp {
     fn resolve(self, ctx: Ctx) -> String {
         let mut current = IpAddr.parse(ctx.peer_ip) catch { return "" }
         if !self.trusts(current) { return current.to_string() }
-        let xff = ctx.header("X-Forwarded-For")
-        let forwarded = ctx.header("Forwarded")
-        let standard = xff == None && forwarded != None
-        let chain = xff ?? (forwarded ?? (ctx.header("X-Real-IP") ?? ""))
-        let hops = split_vec(chain, ",")
-        defer hops.drop()
-        let mut i = hops.len()
-        while i > 0 && self.trusts(current) {
-            i -= 1
-            let Some(ip) = forwarded_node(hops[i], standard) else { break }
-            current = ip
+        let mut source = self.source
+        if source == "" {
+            source = "x-real-ip"
+            if ctx.header("x-forwarded-for") != None { source = "x-forwarded-for" }
+            else if ctx.header("forwarded") != None { source = "forwarded" }
+        }
+        // Each repeated field extends the same list. Walk from the final field
+        // so an earlier client-supplied line cannot shadow a proxy's append.
+        let lines = header_values(ctx.raw_headers, source)
+        defer lines.drop()
+        let mut line = lines.len()
+        if source == "x-real-ip" && line != 1 { return current.to_string() }
+        while line > 0 {
+            line -= 1
+            let hops = split_vec(lines[line], ",")
+            defer hops.drop()
+            let mut i = hops.len()
+            if source == "x-real-ip" && i != 1 { return current.to_string() }
+            while i > 0 {
+                i -= 1
+                let Some(ip) = forwarded_node(hops[i], source == "forwarded") else { return current.to_string() }
+                current = ip
+                if !self.trusts(current) { return current.to_string() }
+            }
         }
         return current.to_string()
     }
