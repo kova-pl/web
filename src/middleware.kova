@@ -15,6 +15,7 @@ import std.sync.{PermitPool}
 import std.task.{monotonic_now_ns}
 import std.text.{byte_len, parse_i64}
 import std.time.{Duration, Instant}
+import static_files
 import context
 
 extern "C" fn fflush(stream: i64) -> i32
@@ -46,12 +47,14 @@ pub fn middleware_fn(mw: CustomMiddleware) -> Middleware {
 
 pub enum Endpoint {
     Plain(Handler),
+    Files(StaticFiles),
     Fallible(TryHandler),
 }
 
 impl Endpoint {
     fn run(self, ctx: Ctx) -> Response {
         return match self {
+            Endpoint.Files(files) => files.serve(ctx, ctx.param("asset") ?? ""),
             Endpoint.Plain(handler) => handler(ctx),
             Endpoint.Fallible(handler) => handler(ctx) catch err { Response.error(err) },
         }

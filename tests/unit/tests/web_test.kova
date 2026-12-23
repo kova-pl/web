@@ -12,7 +12,7 @@ import std.time.{Duration}
 import std.tls.{TlsStream}
 import std.validate.{validate, Validate, ValidationErrors}
 import web.{
-    MultipartLimits, MultipartError,
+    MultipartLimits, MultipartError, StaticConfig,
     AccessLog, AccessLogEntry, BodyLimit, ConcurrencyLimiter, Cors, Ctx, JsonBody, Next,
     Recovery, RequestId, Response, RouteParams, Router, Timeout, TlsConfig, WebError,
 }
@@ -512,4 +512,34 @@ fn test_multipart() {
     assert_msg(match ctx.multipart(MultipartLimits { max_total_bytes: 10 }) {
         Err(MultipartError.TooLarge) => true, _ => false,
     }, "total bound")
+}
+
+@test("static index, validators, single ranges, encoding quality and confinement")
+fn test_static_files() {
+    let app = Router.new()
+    defer app.destroy()
+    let _ = app.static_files("/files", StaticConfig { root: "assets", max_age: 60, dynamic: true })
+    let full = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "", ""))
+    assert_msg(full.body == "abcdef012345", "index")
+    let tag = full.header("etag") ?? ""
+    assert_msg(tag != "" && full.header("cache-control") == Some("public, max-age=60"), "validator")
+    let cached = app.handle_ctx(Ctx.test_request("GET", "/files/index.html", "", "If-None-Match: " + tag, ""))
+    assert_msg(cached.status == 304 && cached.body == "", "not modified")
+    let range = app.handle_ctx(Ctx.test_request("GET", "/files/index.html", "", "Range: bytes=2-4", ""))
+    assert_msg(range.status == 206 && range.body == "cde" && range.header("content-range") == Some("bytes 2-4/12"), "range")
+    let bad = app.handle_ctx(Ctx.test_request("GET", "/files/index.html", "", "Range: bytes=12-14", ""))
+    assert_msg(bad.status == 416 && bad.header("content-range") == Some("bytes */12"), "range rejected")
+    let escape = app.handle_ctx(Ctx.test_request("GET", "/files/../mod.kova", "", "", ""))
+    assert_msg(escape.status == 404, "escape rejected")
+    let encoded = app.handle_ctx(Ctx.test_request("GET", "/files/%2e%2e/mod.kova", "", "", ""))
+    assert_msg(encoded.status == 404, "encoded escape rejected")
+    let gz = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: br;q=0, gzip, zstd;q=0.2", ""))
+    assert_msg(gz.header("content-encoding") == Some("gzip") && gz.header("etag") != Some(tag), "gzip")
+    let wire = gz.into_http_response()
+    defer wire.body.drop()
+    assert_msg(wire.body.at(0) == Some(31) && wire.body.at(1) == Some(139), "binary gzip bytes")
+    let br = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: br", ""))
+    assert_msg(br.header("content-encoding") == Some("br"), "brotli")
+    let zstd = app.handle_ctx(Ctx.test_request("GET", "/files/", "", "Accept-Encoding: zstd, br, gzip", ""))
+    assert_msg(zstd.header("content-encoding") == Some("zstd"), "zstd")
 }

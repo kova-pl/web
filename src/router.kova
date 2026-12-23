@@ -6,6 +6,7 @@ package web
 import std.collections.{Vec}
 import std.http.types.{HttpMethod, HttpRequest}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
+import static_files
 import context
 import middleware
 
@@ -197,6 +198,12 @@ impl Router {
             }
         }
         return Router { base: base, addr: addr }
+    }
+
+    pub fn static_files(self, prefix: String, config: StaticConfig) -> Router {
+        let files = Endpoint.Files(StaticFiles.new(config))
+        let _ = self.endpoint(HttpMethod.Get, join_route_path(prefix, "*asset"), files)
+        return self.endpoint(HttpMethod.Get, prefix, files)
     }
 
     /// Registers a global middleware executed around every request (in registration order).

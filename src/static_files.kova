@@ -1,0 +1,177 @@
+//! Root-confined static GETs with representation-specific validators and byte ranges.
+package web
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress.gzip.{gzip_compress_bytes}
+import std.compress.zstd.{zstd_compress_bytes}
+import std.compress.brotli.{brotli_compress_bytes}
+import std.crypto.{sha256_hex_bytes_buf}
+import std.fs.{OsFs, canonicalize}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, parse_f64, parse_i64, split, split_once, starts_with, to_lower, trim}
+import context
+
+pub struct StaticConfig {
+    pub root: String,
+    pub index_file: String = "index.html",
+    pub max_age: i64 = 0,
+    pub precompressed: bool = true,
+    pub dynamic: bool = false,
+    pub max_file_bytes: u64 = 16777216,
+}
+
+pub struct StaticFiles {
+    config: StaticConfig,
+}
+
+fn safe_relative(path: String) -> bool {
+    if starts_with(path, "/") || contains(path, "\\") || contains(path, "%") { return false }
+    let mut segments = split(path, "/")
+    while let Some(segment) = segments.next() {
+        if segment.value == ".." || segment.value == "." { return false }
+    }
+    let mut i = 0
+    while i < byte_len(path) {
+        if byte_at(path, i) < 32 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn mime(path: String) -> String {
+    if ends_with(path, ".html") { return "text/html; charset=utf-8" }
+    if ends_with(path, ".txt") { return "text/plain; charset=utf-8" }
+    if ends_with(path, ".css") { return "text/css" }
+    if ends_with(path, ".js") { return "text/javascript" }
+    if ends_with(path, ".json") { return "application/json" }
+    if ends_with(path, ".svg") { return "image/svg+xml" }
+    if ends_with(path, ".png") { return "image/png" }
+    if ends_with(path, ".jpg") || ends_with(path, ".jpeg") { return "image/jpeg" }
+    if ends_with(path, ".wasm") { return "application/wasm" }
+    return "application/octet-stream"
+}
+
+fn quality(header: String, coding: String) -> f64 {
+    let mut wildcard = 0.0
+    let mut items = split(to_lower(header), ",")
+    while let Some(item) = items.next() {
+        let mut name = trim(item.value)
+        let mut q = 1.0
+        if let Some(pair) = split_once(name, ";") {
+            name = trim(pair.0)
+            let param = trim(pair.1)
+            if !starts_with(param, "q=") { continue }
+            q = parse_f64(byte_slice(param, 2, byte_len(param))) ?? 0.0
+            if q < 0.0 || q > 1.0 { q = 0.0 }
+        }
+        if name == coding || (name == "brotli" && coding == "br") { return q }
+        if name == "*" { wildcard = q }
+    }
+    return wildcard
+}
+
+fn read_static(fs: OsFs, root: String, path: String, cap: u64) -> Option[Bytes] {
+    let resolved = canonicalize(root + "/" + path) catch { return None }
+    if root != "/" && !starts_with(resolved, root + "/") { return None }
+    // Use the directory capability even after checking the canonical name.
+    let data = fs.read_bytes(path, ByteSize.b(cap)) catch { return None }
+    return Some(move data)
+}
+
+fn compress_static(data: Bytes, coding: String) -> Option[Bytes] {
+    if coding == "gzip" {
+        let out = gzip_compress_bytes(data.as_slice()) catch { return None }
+        return Some(move out)
+    }
+    if coding == "br" {
+        let out = brotli_compress_bytes(data.as_slice()) catch { return None }
+        return Some(move out)
+    }
+    let out = zstd_compress_bytes(data.as_slice()) catch { return None }
+    return Some(move out)
+}
+
+fn file_range(header: String, size: i64) -> Option[(i64, i64)] {
+    if !starts_with(header, "bytes=") || size == 0 { return None }
+    let Some(pair) = split_once(byte_slice(header, 6, byte_len(header)), "-") else { return None }
+    if pair.0 == "" {
+        let suffix = parse_i64(pair.1) ?? 0
+        if suffix <= 0 { return None }
+        let start = if suffix > size { 0 } else { size - suffix }
+        return Some((start, size - 1))
+    }
+    let start = parse_i64(pair.0) ?? -1
+    let end = if pair.1 == "" { size - 1 } else { parse_i64(pair.1) ?? -1 }
+    if start < 0 || start >= size || end < start { return None }
+    return Some((start, if end >= size { size - 1 } else { end }))
+}
+
+fn file_response(ctx: Ctx, path: String, data: Bytes, coding: String, age: i64) -> Response {
+    let tag = "\"" + coding + "-" + sha256_hex_bytes_buf(data) + "\""
+    let mut response = Response { status: 200, headers: "", content_type: mime(path), body: "" }
+        .with_header("ETag", tag).with_header("Accept-Ranges", "bytes")
+        .with_header("Cache-Control", "public, max-age=" + fmt_i64(age))
+        .with_header("Vary", "Accept-Encoding")
+    if coding != "" { response = response.with_header("Content-Encoding", coding) }
+    let mut tags = split(ctx.header("if-none-match") ?? "", ",")
+    while let Some(item) = tags.next() {
+        let value = trim(item.value)
+        if value == "*" || value == tag || value == "W/" + tag {
+            response.status = 304
+            return response
+        }
+    }
+    if let Some(range) = ctx.header("range") {
+        let Some(span) = file_range(range, data.len()) else {
+            response.status = 416
+            return response.with_header("Content-Range", "bytes */" + fmt_i64(data.len()))
+        }
+        response.status = 206
+        response = response.with_header("Content-Range", "bytes " + fmt_i64(span.0) + "-" + fmt_i64(span.1) + "/" + fmt_i64(data.len()))
+        let piece = data.slice_copy(span.0, span.1 + 1) catch { return Response.text(500, "read failed") }
+        defer piece.drop()
+        return response.with_bytes(piece)
+    }
+    return response.with_bytes(data)
+}
+
+impl StaticFiles {
+    pub fn new(config: StaticConfig) -> StaticFiles { return StaticFiles { config: config } }
+
+    pub fn serve(self, ctx: Ctx, relative: String) -> Response {
+        let cfg = self.config
+        let missing = Response.text(404, "Not Found")
+        if !safe_relative(relative) { return missing }
+        let index = relative == "" || ends_with(relative, "/")
+        let path = if index { relative + cfg.index_file } else { relative }
+        if !safe_relative(path) || path == "" { return missing }
+        let root = canonicalize(cfg.root) catch { return missing }
+        let fs = OsFs.open(root) catch { return missing }
+        defer fs.destroy()
+        let Some(move data) = read_static(fs, root, path, cfg.max_file_bytes) else { return missing }
+        defer data.drop()
+        let header = ctx.header("accept-encoding") ?? ""
+        let mut z = quality(header, "zstd")
+        let mut b = quality(header, "br")
+        let mut g = quality(header, "gzip")
+        while z > 0.0 || b > 0.0 || g > 0.0 {
+            let coding = if z >= b && z >= g { "zstd" } else if b >= g { "br" } else { "gzip" }
+            let ext = if coding == "zstd" { ".zst" } else if coding == "br" { ".br" } else { ".gz" }
+            if cfg.precompressed {
+                if let Some(move encoded) = read_static(fs, root, path + ext, cfg.max_file_bytes) {
+                    defer encoded.drop()
+                    return file_response(ctx, path, encoded, coding, cfg.max_age)
+                }
+            }
+            if cfg.dynamic {
+                if let Some(move encoded) = compress_static(data, coding) {
+                    defer encoded.drop()
+                    return file_response(ctx, path, encoded, coding, cfg.max_age)
+                }
+            }
+            if coding == "zstd" { z = 0.0 } else if coding == "br" { b = 0.0 } else { g = 0.0 }
+        }
+        return file_response(ctx, path, data, "", cfg.max_age)
+    }
+}

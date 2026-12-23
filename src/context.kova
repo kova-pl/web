@@ -6,6 +6,7 @@
 package web
 
 import std.bytes.{Bytes}
+import std.encoding.{ByteString}
 import std.http.wire.{HttpBodyReader}
 import multipart
 import std.json.{JsonBuilder, JsonDecodeErr}
@@ -163,6 +164,7 @@ pub struct Response {
     pub content_type: String,
     pub headers: String,
     pub body: String,
+    binary: Option[ByteString] = None,
 }
 
 fn web_is_valid_header_name(name: String) -> bool {
@@ -209,6 +211,17 @@ fn web_is_managed_header(name: String) -> bool {
 }
 
 impl Response {
+    fn with_bytes(mut self, data: Bytes) -> Response {
+        if let Ok(text) = data.to_str() {
+            if byte_len(text) == data.len() {
+                self.body = text
+                return self
+            }
+        }
+        self.binary = Some(ByteString.from_bytes(data))
+        return self
+    }
+
     pub fn ok_json(body: String) -> Response {
         return Response.json(200, body)
     }
@@ -272,6 +285,7 @@ impl Response {
             content_type: self.content_type,
             headers: self.headers + name + ": " + value + "\r\n",
             body: self.body,
+            binary: self.binary,
         }
     }
 
@@ -308,6 +322,8 @@ impl Response {
         let is_empty_status = code == 204 || code == 304 || (code >= 100 && code < 200)
         let body_bytes = if is_empty_status {
             Bytes.new()
+        } else if let Some(data) = self.binary {
+            data.to_bytes() catch { Bytes.new() }
         } else {
             Bytes.from_str(self.body) catch { Bytes.new() }
         }

@@ -16,6 +16,7 @@ import middleware.{AccessLog, Recovery, RequestId}
 import router.{Router}
 import server.{WebServer}
 import tls.{TlsConfig, H2Handler}
+import static_files.{StaticFiles, StaticConfig}
 
 /// Creates an empty `Router`.
 @io
