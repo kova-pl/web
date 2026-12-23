@@ -15,7 +15,7 @@ extern "C" fn free(p: i64) -> void
 struct RouteEntry {
     method: HttpMethod,
     pattern: String,
-    handler: Handler,
+    handler: Endpoint,
     mw_start: i64,
     mw_len: i64,
 }
@@ -184,8 +184,8 @@ pub struct Router {
 impl Router {
     @io
     pub fn new() -> Router {
-        let align = alignof[RouterCore]()
-        let base = unsafe { calloc(1, sizeof[RouterCore]() + align) }
+        let align = builtin.align_of[RouterCore]()
+        let base = unsafe { calloc(1, builtin.size_of[RouterCore]() + align) }
         assert_msg(base != 0, "web.Router: out of memory")
         let addr = (base + align - 1) & -align
         let p = router_core_ptr(addr)
@@ -223,6 +223,10 @@ impl Router {
 
     /// Registers a route for an explicit `HttpMethod` and pattern (`:id`, `{id}`, `*wild`).
     pub fn route(self, method: HttpMethod, pattern: String, handler: Handler) -> Router {
+        return self.endpoint(method, pattern, Endpoint.Plain(handler))
+    }
+
+    fn endpoint(self, method: HttpMethod, pattern: String, handler: Endpoint) -> Router {
         let full = join_route_path("", pattern)
         let p = router_core_ptr(self.addr)
         unsafe {
@@ -267,23 +271,23 @@ impl Router {
 
     /// Fallible route helpers (`fn(Ctx) -> Result[Response, WebError]`).
     pub fn get_try(self, pattern: String, handler: TryHandler) -> Router {
-        return self.get(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Get, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn post_try(self, pattern: String, handler: TryHandler) -> Router {
-        return self.post(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Post, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn put_try(self, pattern: String, handler: TryHandler) -> Router {
-        return self.put(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Put, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn patch_try(self, pattern: String, handler: TryHandler) -> Router {
-        return self.patch(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Patch, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn delete_try(self, pattern: String, handler: TryHandler) -> Router {
-        return self.delete(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Delete, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn route_count(self) -> i64 {
@@ -361,7 +365,7 @@ impl Router {
         let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
             return router_copy.global_mw_at(idx)
         }
-        return run_indexed_pipeline(global_len, fetch, terminal, ctx)
+        return run_indexed_pipeline(global_len, fetch, Endpoint.Plain(terminal), ctx)
     }
 
     fn dispatch_matched(self, ctx: Ctx) -> Response {
@@ -382,7 +386,7 @@ impl Router {
         let entry = self.route_at(lookup.matched_index)
         let routed_ctx = ctx.with_params(RouteParams.from_match(lookup.pattern, ctx.path()))
         if entry.mw_len == 0 {
-            return (entry.handler)(routed_ctx)
+            return entry.handler.run(routed_ctx)
         }
         let router_copy = self
         let start = entry.mw_start
@@ -405,7 +409,7 @@ impl Router {
         return (new_start, prev_len + 1)
     }
 
-    fn add_grouped_route(self, method: HttpMethod, full_pattern: String, handler: Handler,
+    fn add_grouped_route(self, method: HttpMethod, full_pattern: String, handler: Endpoint,
         mw_start: i64, mw_len: i64) -> void {
         let p = router_core_ptr(self.addr)
         unsafe {
@@ -443,17 +447,17 @@ pub struct RouteGroup {
 
 impl RouteGroup {
     /// Appends a middleware scoped strictly to routes registered on this group (and its children).
-    pub fn use_middleware(mut self, mw: Middleware) -> RouteGroup {
+    pub fn use_middleware(mut self, mw: CustomMiddleware) -> RouteGroup {
+        return self.layer(Middleware.Custom(mw))
+    }
+
+    pub fn layer(mut self, mw: Middleware) -> RouteGroup {
         let (next_start, next_len) = self.router.append_group_middleware(self.mw_start, self.mw_len, mw)
         self.mw_start = next_start
         self.mw_len = next_len
         return self
     }
 
-    /// Concise alias for `use_middleware`.
-    pub fn layer(mut self, mw: Middleware) -> RouteGroup {
-        return self.use_middleware(mw)
-    }
 
     /// Creates a nested sub-group inheriting this group's prefix and middlewares.
     pub fn group(self, sub_prefix: String) -> RouteGroup {
@@ -466,6 +470,10 @@ impl RouteGroup {
     }
 
     pub fn route(self, method: HttpMethod, pattern: String, handler: Handler) -> RouteGroup {
+        return self.endpoint(method, pattern, Endpoint.Plain(handler))
+    }
+
+    fn endpoint(self, method: HttpMethod, pattern: String, handler: Endpoint) -> RouteGroup {
         let full = join_route_path(self.prefix, pattern)
         self.router.add_grouped_route(method, full, handler, self.mw_start, self.mw_len)
         return self
@@ -500,22 +508,22 @@ impl RouteGroup {
     }
 
     pub fn get_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
-        return self.get(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Get, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn post_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
-        return self.post(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Post, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn put_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
-        return self.put(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Put, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn patch_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
-        return self.patch(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Patch, pattern, Endpoint.Fallible(handler))
     }
 
     pub fn delete_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
-        return self.delete(pattern, try_handler(handler))
+        return self.endpoint(HttpMethod.Delete, pattern, Endpoint.Fallible(handler))
     }
 }

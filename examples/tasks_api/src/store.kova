@@ -106,8 +106,8 @@ pub fn encode_stats(stats: TaskStats) -> String {
 impl TaskStore {
     @io
     pub fn new() -> TaskStore {
-        let align = alignof[StoreData]()
-        let base = unsafe { calloc(1, sizeof[StoreData]() + align) }
+        let align = builtin.align_of[StoreData]()
+        let base = unsafe { calloc(1, builtin.size_of[StoreData]() + align) }
         assert_msg(base != 0, "tasks_api.TaskStore: out of memory")
         let addr = (base + align - 1) & -align
         let p = store_ptr(addr)

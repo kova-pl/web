@@ -114,7 +114,7 @@ def expect_json(
 
 def run_checked(cmd: list[str], cwd: Path, label: str) -> subprocess.CompletedProcess[str]:
     print(f"[{label}] {' '.join(cmd)}")
-    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=270)
     if res.stdout.strip():
         print(res.stdout.strip())
     if res.stderr.strip():
@@ -174,15 +174,13 @@ def main() -> int:
         print(f"  [PASS] {name}")
 
     # Phase 1: Check library & run unit tests
-    run_checked([str(kova_bin), "check", str(REPO_ROOT)], REPO_ROOT, "check:web")
+    run_checked([str(kova_bin), "check", "src/lib.kova"], REPO_ROOT, "check:web")
     mark("kova check kova-web (zero errors/warnings)")
 
-    run_checked([str(kova_bin), "fetch", str(UNIT_TEST_DIR)], UNIT_TEST_DIR, "fetch:unit")
-    run_checked([str(kova_bin), "test", str(UNIT_TEST_DIR), "--sanitize=mem"], UNIT_TEST_DIR, "test:web")
+    run_checked([str(kova_bin), "test", "tests/web_test.kova", "--sanitize=mem"], UNIT_TEST_DIR, "test:web")
     mark("kova test kova-web unit tests (--sanitize=mem, 0 leaks)")
 
     # Phase 2: Build examples/tasks_api
-    run_checked([str(kova_bin), "fetch", str(EXAMPLE_DIR)], EXAMPLE_DIR, "fetch:tasks_api")
 
     with tempfile.TemporaryDirectory(prefix="kova-web-e2e-") as tmp:
         tmp_dir = Path(tmp)
@@ -190,7 +188,7 @@ def main() -> int:
         log_path = tmp_dir / "tasks_api.log"
 
         run_checked(
-            [str(kova_bin), "build", str(EXAMPLE_DIR), "-o", str(binary)],
+            [str(kova_bin), "build", "src/main.kova", "-o", str(binary)],
             EXAMPLE_DIR,
             "build:tasks_api",
         )

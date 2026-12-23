@@ -150,15 +150,9 @@ impl WebError {
     }
 }
 
-/// Derivable trait bridging `@derive(Json)`'s inherent `from_json_typed` into
-/// generic `Ctx` JSON extractors (`ctx.json[T]()`, `ctx.json_valid[T]()`).
-///
-/// Annotate request DTOs with `@derive(Json, JsonBody, Validate)` to write:
-/// `let input = ctx.json_valid[CreateUser]()?`
+/// Implement this trait by forwarding to the DTO’s derived from_json_typed method.
 pub trait JsonBody {
-    fn from_json_body(raw: String) -> Result[Self, JsonDecodeErr] {
-        return Self.from_json_typed(raw)
-    }
+    fn from_json_body(raw: String) -> Result[Self, JsonDecodeErr]
 }
 
 /// High-level HTTP response value returned by handlers and transformed by middlewares.
@@ -695,10 +689,11 @@ impl Ctx {
     /// Returns HTTP `413 Payload Too Large` if exceeded, or `400 Bad Request` on malformed JSON.
     pub fn json_max[T: JsonBody](self, max_bytes: i64) -> Result[T, WebError] {
         let body = self.body_text(max_bytes)?
-        let val = T.from_json_body(body) catch err {
-            return Err(WebError.from_json_decode_err(err))
+        let decoded: Result[T, JsonDecodeErr] = T.from_json_body(body)
+        return match decoded {
+            Ok(move value) => Ok(move value),
+            Err(err) => Err(WebError.from_json_decode_err(err)),
         }
-        return Ok(move val)
     }
 
     /// Parses the JSON request body into `T` and validates it via `std.validate.Validate`.

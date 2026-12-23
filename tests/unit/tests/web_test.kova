@@ -268,13 +268,13 @@ fn test_middleware_stack() {
     assert_msg(contains(r_to.body, "\"code\":\"gateway_timeout\""), "504 timeout json")
 }
 
-@derive(Json, JsonBody, Validate)
+@derive(Json, Validate)
 pub struct ValidTag {
     @validate(non_empty: true, min_len: 2, max_len: 16, ascii_alnum: true)
     pub name: String,
 }
 
-@derive(Json, JsonBody, Validate)
+@derive(Json, Validate)
 pub struct ValidAddress {
     @validate(non_empty: true, min_len: 2, max_len: 64)
     pub city: String,
@@ -282,7 +282,7 @@ pub struct ValidAddress {
     pub zip: String,
 }
 
-@derive(Json, JsonBody, Validate)
+@derive(Json, Validate)
 pub struct CreateUserReq {
     @validate(min_len: 3, max_len: 20, ascii: true)
     pub username: String,
@@ -408,7 +408,7 @@ fn test_ctx_json_valid_extractor() {
     }, "ctx.json[T]() decodes without validation")
 }
 
-@derive(Json, JsonBody, Validate)
+@derive(Json, Validate)
 pub struct WebhookReq {
     @validate(url: true)
     pub endpoint: String,
@@ -456,4 +456,16 @@ fn test_ctx_json_valid_url_uuid_float_and_manual_errors() {
     assert_eq(builtin.to[i64](manual_resp.status), 422)
     assert_msg(contains(manual_resp.body, "\"code\":\"validation_failed\""), "manual 422 code")
     assert_msg(contains(manual_resp.body, "\"field\":\"password\",\"code\":\"custom\",\"message\":\"must include a digit\""), "manual field error")
+}
+
+impl JsonBody for CreateUserReq {
+    fn from_json_body(raw: String) -> Result[CreateUserReq, JsonDecodeErr] {
+        return CreateUserReq.from_json_typed(raw)
+    }
+}
+
+impl JsonBody for WebhookReq {
+    fn from_json_body(raw: String) -> Result[WebhookReq, JsonDecodeErr] {
+        return WebhookReq.from_json_typed(raw)
+    }
 }
