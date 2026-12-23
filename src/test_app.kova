@@ -18,9 +18,10 @@ impl TestApp {
         return TestApp { router: router }
     }
 
-    pub fn with_clock(mut self, clock: VirtualClock) -> TestApp {
-        self.clock = Some(clock)
-        return self
+    pub fn with_clock(self, clock: VirtualClock) -> TestApp {
+        let mut req = self
+        req.clock = Some(clock)
+        return req
     }
 
     pub fn request(self, method: String, target: String) -> TestRequest {
@@ -35,25 +36,35 @@ pub struct TestRequest {
     app: TestApp,
     method: String,
     target: String,
+    peer_ip: String = "",
     headers: String = "",
     data: Option[ByteString] = None,
 }
 
 impl TestRequest {
-    pub fn header(mut self, name: String, value: String) -> TestRequest {
+    pub fn peer(self, ip: String) -> TestRequest {
+        let mut req = self
+        req.peer_ip = ip
+        return req
+    }
+
+    pub fn header(self, name: String, value: String) -> TestRequest {
+        let mut req = self
         assert_msg(web_is_valid_header_name(name) && web_is_valid_header_value(value), "invalid header")
-        self.headers = self.headers + name + ": " + value + "\r\n"
-        return self
+        req.headers = req.headers + name + ": " + value + "\r\n"
+        return req
     }
 
-    pub fn json(mut self, body: String) -> TestRequest {
-        self.data = Some(ByteString.from_str(body))
-        return self.header("Content-Type", "application/json")
+    pub fn json(self, body: String) -> TestRequest {
+        let mut req = self
+        req.data = Some(ByteString.from_str(body))
+        return req.header("Content-Type", "application/json")
     }
 
-    pub fn bytes(mut self, body: Bytes) -> TestRequest {
-        self.data = Some(ByteString.from_bytes(body))
-        return self
+    pub fn bytes(self, body: Bytes) -> TestRequest {
+        let mut req = self
+        req.data = Some(ByteString.from_bytes(body))
+        return req
     }
 
     @io
@@ -62,6 +73,7 @@ impl TestRequest {
         let end = find_byte_offset(self.target, "?", 0) ?? n
         let query = if end < n { byte_slice(self.target, end + 1, n) } else { "" }
         let mut ctx = Ctx.test_request(self.method, byte_slice(self.target, 0, end), query, self.headers, "")
+        ctx.peer_ip = self.peer_ip
         if let Some(data) = self.data {
             let text = data.as_text()
             ctx.raw_body_len = data.len()

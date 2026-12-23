@@ -1,0 +1,134 @@
+package web
+
+import context
+import middleware
+import std.crypto.{ct_eq, hmac_sha256_hex}
+import std.net.address.{IpAddr, IpPrefix, AddrPort}
+import std.text.{byte_len, byte_slice, split_vec, split_once, trim, to_lower, starts_with, ends_with}
+
+pub struct SecurityHeaders {
+    pub csp: String = "default-src 'self'; object-src 'none'; frame-ancestors 'none'",
+    pub hsts: String = "max-age=31536000",
+    pub content_type_options: String = "nosniff",
+    pub referrer: String = "no-referrer",
+    pub frame: String = "DENY",
+    pub permissions: String = "camera=(), microphone=(), geolocation=()",
+}
+
+fn policy_header(r: Response, name: String, value: String) -> Response {
+    if value == "" { return r }
+    return r.with_header_if_absent(name, value)
+}
+
+impl SecurityHeaders {
+    pub fn new() -> Middleware { return Middleware.Secure(SecurityHeaders {}) }
+    pub fn middleware(self) -> Middleware { return Middleware.Secure(self) }
+
+    fn apply(self, ctx: Ctx, next: Next) -> Response {
+        let mut r = next.run(ctx)
+        r = policy_header(r, "Content-Security-Policy", self.csp)
+        r = policy_header(r, "Strict-Transport-Security", self.hsts)
+        r = policy_header(r, "X-Content-Type-Options", self.content_type_options)
+        r = policy_header(r, "Referrer-Policy", self.referrer)
+        r = policy_header(r, "X-Frame-Options", self.frame)
+        return policy_header(r, "Permissions-Policy", self.permissions)
+    }
+}
+
+pub struct CsrfGuard {
+    pub cookie: String = "csrf",
+    pub field: String = "_csrf",
+}
+
+impl CsrfGuard {
+    pub fn new() -> Middleware { return Middleware.Csrf(CsrfGuard {}) }
+    pub fn middleware(self) -> Middleware { return Middleware.Csrf(self) }
+
+    fn apply(self, ctx: Ctx, next: Next) -> Response {
+        if ctx.method() == "GET" || ctx.method() == "HEAD" || ctx.method() == "OPTIONS" {
+            return next.run(ctx)
+        }
+        let expected = ctx.cookie(self.cookie) ?? ""
+        let mut token = ctx.header("X-CSRF-Token") ?? ""
+        if token == "" && media_type(ctx.header("Content-Type") ?? "") == "application/x-www-form-urlencoded" {
+            let body = ctx.body_text(65536) catch { "" }
+            token = QueryMap.parse(body).get(self.field) ?? ""
+        }
+        if expected == "" || !ct_eq(expected, token) { return Response.text(403, "CSRF check failed") }
+        return next.run(ctx)
+    }
+}
+
+/// Comma-separated IP addresses and CIDRs. Invalid hops stop traversal.
+pub struct RealIp {
+    trusted: String,
+}
+
+fn forwarded_node(raw: String, standard: bool) -> Option[IpAddr] {
+    let mut value = trim(raw)
+    if standard {
+        let fields = split_vec(raw, ";")
+        defer fields.drop()
+        value = ""
+        let mut i = 0
+        while i < fields.len() {
+            let Some((key, v)) = split_once(fields[i], "=") else { return None }
+            if to_lower(trim(key)) == "for" {
+                if value != "" { return None }
+                value = trim(v)
+            }
+            i += 1
+        }
+        if byte_len(value) >= 2 && starts_with(value, "\"") && ends_with(value, "\"") {
+            value = byte_slice(value, 1, byte_len(value) - 1)
+        }
+    }
+    if let Ok(pair) = AddrPort.parse(value) { return Some(pair.addr()) }
+    if starts_with(value, "[") && ends_with(value, "]") {
+        value = byte_slice(value, 1, byte_len(value) - 1)
+    }
+    let ip = IpAddr.parse(value) catch { return None }
+    return Some(ip)
+}
+
+impl RealIp {
+    pub fn new(trusted: String) -> Middleware { return Middleware.Proxy(RealIp { trusted: trusted }) }
+
+    fn trusts(self, ip: IpAddr) -> bool {
+        let rules = split_vec(self.trusted, ",")
+        defer rules.drop()
+        let mut i = 0
+        while i < rules.len() {
+            let rule = trim(rules[i])
+            if let Ok(prefix) = IpPrefix.parse(rule) {
+                if prefix.contains(ip) { return true }
+            } else if let Ok(addr) = IpAddr.parse(rule) {
+                if addr.eq(ip) { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn resolve(self, ctx: Ctx) -> String {
+        let mut current = IpAddr.parse(ctx.peer_ip) catch { return "" }
+        if !self.trusts(current) { return current.to_string() }
+        let xff = ctx.header("X-Forwarded-For")
+        let forwarded = ctx.header("Forwarded")
+        let standard = xff == None && forwarded != None
+        let chain = xff ?? (forwarded ?? (ctx.header("X-Real-IP") ?? ""))
+        let hops = split_vec(chain, ",")
+        defer hops.drop()
+        let mut i = hops.len()
+        while i > 0 && self.trusts(current) {
+            i -= 1
+            let Some(ip) = forwarded_node(hops[i], standard) else { break }
+            current = ip
+        }
+        return current.to_string()
+    }
+
+    fn apply(self, ctx: Ctx, next: Next) -> Response {
+        return next.run(ctx.with_state("real_ip", self.resolve(ctx)))
+    }
+}

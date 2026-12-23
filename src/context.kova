@@ -540,6 +540,7 @@ impl StateBag {
 /// Per-request execution context wrapping request metadata, body, extracted `RouteParams`,
 /// parsed `QueryMap`, request ID, deadline, and per-request typed/string state.
 pub struct Ctx {
+    pub peer_ip: String = "",
     clock: Option[VirtualClock] = None,
     incoming: Option[HttpBodyReader] = None,
     upload_limit: i64 = -1,
@@ -646,6 +647,7 @@ impl Ctx {
             Err(_) => ("", false),
         }
         return Ctx {
+            peer_ip: match request.peer { Some(peer) => peer.addr().to_string(), None => "" },
             raw_method: method,
             raw_path: path,
             raw_query_str: query,

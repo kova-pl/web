@@ -67,8 +67,9 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
         let Some(mut request) = next else { return }
         let upload = media_type(header_value(request.headers, "content-type") ?? "") == "multipart/form-data"
         let resp = if upload {
-            let ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
+            let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
                 .with_alpn(alpn).with_upload(request.body, max_body_bytes)
+            if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
             if ctx.body_len() > max_body_bytes {
                 Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
             } else {

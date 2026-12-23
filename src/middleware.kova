@@ -10,6 +10,7 @@
 package web
 
 import streams
+import security
 
 import std.fmt.{fmt_i64}
 import std.rand.{Csprng}
@@ -40,6 +41,9 @@ pub enum Middleware {
     Limit(i64),
     CrossOrigin(CorsConfig),
     Concurrent(PermitPool),
+    Secure(SecurityHeaders),
+    Proxy(RealIp),
+    Csrf(CsrfGuard),
     Timed(i64),
 }
 
@@ -468,6 +472,9 @@ impl Middleware {
             Middleware.Limit(max_bytes) => BodyLimit.apply(ctx, next, max_bytes),
             Middleware.CrossOrigin(config) => Cors.apply(ctx, next, config),
             Middleware.Concurrent(pool) => ConcurrencyLimiter.apply(ctx, next, pool),
+            Middleware.Secure(config) => config.apply(ctx, next),
+            Middleware.Proxy(config) => config.apply(ctx, next),
+            Middleware.Csrf(config) => config.apply(ctx, next),
             Middleware.Timed(budget_ns) => Timeout.apply(ctx, next, budget_ns),
         }
     }
