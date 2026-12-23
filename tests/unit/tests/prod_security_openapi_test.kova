@@ -4,9 +4,13 @@ import std.time.{Duration}
 import std.text.{contains, replace_all}
 import std.fmt.{fmt_i64}
 import std.bytes.{Bytes}
-import std.json.{JsonCursor}
+import std.json.{JsonCursor, JsonDecodeErr}
 import std.validate.{validate}
-import web.{json_schema, OpenApiInfo, RouteMeta, Jwk, Jwks, JwtAuth, jwt_sign, SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
+import web.{
+    json_schema, OpenApiInfo, RouteMeta, Jwk, Jwks, JwtAuth, jwt_sign, SessionStore,
+    SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response,
+    TestApp, Timeout, VirtualClock, JsonBody, WebError,
+}
 
 @test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
 fn test_clock_pipeline() {
@@ -169,4 +173,32 @@ fn test_scoped_clock() {
     let n = app.get("/").send().body
     assert_msg(n == "123", n)
     assert_msg(slot.get() == None, "restored")
+}
+
+@derive(Json)
+pub struct EchoMessage {
+    pub value: String,
+}
+
+impl JsonBody for EchoMessage {
+    fn from_json_body(raw: String) -> Result[EchoMessage, JsonDecodeErr] {
+        return EchoMessage.from_json_typed(raw)
+    }
+}
+
+@test("TestApp round trips a typed DTO through group middleware and a fallible extractor")
+fn test_typed_client() {
+    let r = Router.new()
+    defer r.destroy()
+    let group = r.group("/v1").layer(SecurityHeaders.new())
+    let _ = group.post_try("/echo", |c: Ctx| -> Result[Response, WebError] {
+        let msg = c.json[EchoMessage]()?
+        return Ok(Response.ok_json(msg.to_json()))
+    })
+    let req = TestApp.new(r).post("/v1/echo")
+    assert_msg(req.json("{").send().status == 400, "malformed")
+    let res = req.json("{\"value\":\"ok\"}").send()
+    assert_msg(res.header("x-frame-options") == Some("DENY"), "group middleware")
+    let msg = res.json[EchoMessage]() catch { assert_msg(false, "decode"); return }
+    assert_msg(msg.value == "ok", "round trip")
 }
