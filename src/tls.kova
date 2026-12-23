@@ -3,13 +3,15 @@ package web
 
 import std.bytes.{Bytes}
 import router
+import std.http.server.{ServerShutdown}
 import std.http.types.{HttpErr, HttpLimits, HttpTimeouts}
 import std.http.wire.{HttpKeepAliveConn}
-import std.net.{TcpStream}
+import std.net.{TcpStream, NetErr}
 import std.net.address.{AddrPort}
 import std.time.{Deadline, Duration}
 import std.tls.{TlsErr, TlsServerConfig, SharedTlsServerConfig, TlsStream}
 
+extern "C" fn keel_http_shutdown_accept(handle: i64, fd: i64) -> i64
 extern "C" fn keel_tls_server_config_create(cert: String, key: String, ca: String, minimum: i32, protocols: i64) -> i64
 extern "C" fn keel_http_peer_fd(peer: i64) -> i64
 extern "C" fn keel_http_peer_close(peer: i64) -> void
@@ -53,6 +55,7 @@ impl TlsConfig {
             let handle = unsafe { keel_tls_server_config_create(self.identity.cert_file,
                 self.identity.key_file, ca, 771, protocols.runtime_handle()) }
             if handle <= 0 { return Err(HttpErr.Tls(TlsErr.BadConfig)) }
+            assert_msg(builtin.size_of[SharedTlsServerConfig]() == 8, "incompatible Kova TLS ABI")
             let p = unsafe { builtin.ptr_cast[*mut SharedTlsServerConfig](&handle) }
             return Ok(unsafe { *p })
         }
@@ -73,10 +76,21 @@ struct ManagedConnection {
     peer: Option[AddrPort],
 }
 
+fn next_tls_peer(shutdown: ServerShutdown, fd: i64) -> Result[i64, HttpErr] {
+    assert_msg(builtin.size_of[ServerShutdown]() == 8, "incompatible Kova shutdown ABI")
+    assert_msg(builtin.size_of[ManagedConnection]() == builtin.size_of[HttpKeepAliveConn](), "incompatible Kova HTTP ABI")
+    let sp = unsafe { builtin.ptr_cast[*mut i64](&shutdown) }
+    let peer = unsafe { keel_http_shutdown_accept(*sp, fd) }
+    if peer == -10 { return Ok(0) }
+    if peer < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+    return Ok(peer)
+}
+
 fn accept_secure(peer: i64, config: SharedTlsServerConfig, h2: Option[H2Handler],
-    timeout: u64, limits: HttpLimits, app: Router, timeouts: HttpTimeouts,
+    limits: HttpLimits, app: Router, timeouts: HttpTimeouts,
     max_body: i64, keep_alive: bool) -> void {
     let stream = TcpStream.__from_fd_value(unsafe { keel_http_peer_fd(peer) })
+    let timeout = timeouts.read_header_ns
     let deadline = if timeout == 0 { Deadline.none() } else {
         Deadline.after(Duration.from_ns(builtin.lossy_to[i64](timeout)))
     }
@@ -103,22 +117,4 @@ fn accept_secure(peer: i64, config: SharedTlsServerConfig, h2: Option[H2Handler]
         return
     }
     serve_connection(move conn, app, timeouts, max_body, keep_alive, selected)
-}
-
-fn release_tls(config: Option[SharedTlsServerConfig]) -> void {
-    if let Some(prepared) = config { prepared.destroy() }
-}
-
-fn accept_plain(peer: i64, limits: HttpLimits, app: Router, timeouts: HttpTimeouts,
-    max_body: i64, keep_alive: bool) -> void {
-    let fd = unsafe { keel_http_peer_fd(peer) }
-    let handle = unsafe { keel_http_wire_open_peer(peer, 0) }
-    if handle == 0 { return }
-    let raw = ManagedConnection {
-        socket: ManagedSocket { handle: handle, limits: limits, managed: true, plain_fd: fd },
-        peer: None,
-    }
-    let p = unsafe { builtin.ptr_cast[*mut HttpKeepAliveConn](&raw) }
-    let conn = unsafe { *p }
-    serve_connection(move conn, app, timeouts, max_body, keep_alive, "")
 }
