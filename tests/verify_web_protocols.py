@@ -60,8 +60,10 @@ def plain(port, compressed):
     assert request(port, "/assets/escape")[0] == 404
     assert request(port, "/assets/", **{"Accept-Encoding": "gzip"})[2] == compressed
     assert request(port, "/assets/", Range="bytes=1-3")[2] == b"bcd"
-    status, headers, events = request(port, "/events")
+    status, headers, events = request(port, "/events", Origin="https://example.test")
     assert status == 200 and headers["Content-Type"].startswith("text/event-stream")
+    assert headers["Cache-Control"] == "no-cache"
+    assert headers["X-Request-Id"] and headers["Access-Control-Allow-Origin"] == "*"
     assert events == b"event: update\ndata: hello\n\ndata: world\n\n"
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
         sock.sendall(b"GET /chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"

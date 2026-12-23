@@ -2,7 +2,7 @@
 package web
 
 import std.bytes.{Bytes}
-import std.http.types.{HttpErr}
+import std.http.types.{HttpErr, HttpResponse}
 import std.http.wire.{HttpKeepAliveConn}
 import std.http.ws.{WsFrame, ws_accept_key, ws_encode_frame}
 import std.http.ws_decode.{ws_decode_frame}
@@ -117,7 +117,14 @@ fn serve_stream(move conn: HttpKeepAliveConn, action: StreamAction, resp: Respon
             handler(ctx, socket)
         },
         StreamAction.Events(ctx, handler) => {
-            let mut stream = SseStream.open(mut wire, false) catch { return }
+            // SseStream.open creates a fresh response without middleware headers.
+            let mut response = HttpResponse.sse("")
+            defer response.body.drop()
+            response.headers = resp.headers
+            let writer = wire.begin_chunked(mut response, false) catch { return }
+            // Kova 0.5 SseStream wraps a single private HttpBodyWriter.
+            let p = unsafe { builtin.ptr_cast[*mut SseStream](&writer) }
+            let mut stream = unsafe { *p }
             handler(ctx, stream)
             stream.finish() catch {}
         },

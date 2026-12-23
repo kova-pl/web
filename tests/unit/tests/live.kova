@@ -3,7 +3,7 @@ package live
 import std.text.{parse_i64}
 import std.tls.{TlsStream}
 import std.fmt.{fmt_i64}
-import web.{Router, BodyLimit, MultipartError, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
+import web.{Router, RequestId, Cors, BodyLimit, MultipartError, WsConn, StaticConfig, MultipartLimits, WebServer, TlsConfig, Ctx, Response}
 import std.process.{env_get}
 import std.http.sse.{SseStream, SseEvent}
 
@@ -11,6 +11,7 @@ import std.http.sse.{SseStream, SseEvent}
 fn main() -> i64 {
     let app = Router.new()
     defer app.destroy()
+    let _ = app.use_middleware(RequestId.new()).use_middleware(Cors.permissive())
     let _ = app.use_middleware(BodyLimit.new(70000))
     let port = parse_i64(env_get("WEB_PORT") ?? "") ?? 0
     let _ = app.get("/", |ctx: Ctx| -> Response {
