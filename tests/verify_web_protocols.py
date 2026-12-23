@@ -73,6 +73,16 @@ def plain(port, compressed):
     assert request(port, "/assets/escape")[0] == 404
     assert request(port, "/assets/", **{"Accept-Encoding": "gzip"})[2] == compressed
     assert request(port, "/assets/", Range="bytes=1-3")[2] == b"bcd"
+    _, headers, full = request(port, "/assets/")
+    tag = headers["ETag"]
+    status, _, part = request(port, "/assets/", Range="bytes=1-3", **{"If-Range": tag})
+    assert status == 206 and part == b"bcd"
+    for stale in ['"old"', "W/" + tag, "Wed, 21 Oct 2015 07:28:00 GMT"]:
+        status, headers, body = request(port, "/assets/", Range="bytes=1-3", **{"If-Range": stale})
+        assert status == 200 and body == full and "Content-Range" not in headers
+    status, _, body = request(port, "/assets/", Range="bytes=1-3",
+                              **{"If-Range": tag, "Accept-Encoding": "gzip"})
+    assert status == 200 and body == compressed
     status, headers, events = request(port, "/events", Origin="https://example.test")
     assert status == 200 and headers["Content-Type"].startswith("text/event-stream")
     assert headers["Cache-Control"] == "no-cache"

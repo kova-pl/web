@@ -124,6 +124,11 @@ fn file_response(ctx: Ctx, path: String, data: Bytes, coding: String, age: i64) 
             return response
         }
     }
+    // Only a strong match for this coding can validate a partial transfer.
+    // We emit no Last-Modified, so dates cannot validate this representation.
+    if let Some(validator) = ctx.header("if-range") {
+        if trim(validator) != tag { return response.with_bytes(data) }
+    }
     if let Some(range) = ctx.header("range") {
         let Some(span) = file_range(range, data.len()) else {
             response.status = 416
