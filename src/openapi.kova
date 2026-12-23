@@ -2,6 +2,8 @@
 package web
 
 import router
+import std.validate.{validate}
+import std.meta
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import std.http.types.{HttpMethod}
@@ -184,4 +186,80 @@ impl OpenApiBuilder {
         b.end_object()
         return b.finish()
     }
+}
+
+fn field_schema(kind: String, rule: validate, nullable: bool) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    if nullable {
+        b.begin_field_array("type")
+        b.elem_str(kind)
+        b.elem_str("null")
+        b.end_array()
+    } else { b.field_str("type", kind) }
+    if let Some(low) = rule.min { b.field_i64("minimum", low) }
+    if let Some(high) = rule.max { b.field_i64("maximum", high) }
+    let min_len = rule.min_len ?? 0
+    if rule.non_empty || min_len > 0 {
+        let lower = if min_len > 0 { min_len } else { 1 }
+        b.field_i64(if kind == "array" { "minItems" } else { "minLength" }, lower)
+    }
+    if let Some(upper) = rule.max_len {
+        b.field_i64(if kind == "array" { "maxItems" } else { "maxLength" }, upper)
+    }
+    if rule.email { b.field_str("format", "email") }
+    else if rule.url { b.field_str("format", "uri") }
+    else if rule.uuid { b.field_str("format", "uuid") }
+    if let Some(pattern) = rule.pattern { b.field_str("pattern", pattern) }
+    else if rule.ascii_alnum { b.field_str("pattern", "^[A-Za-z0-9]*$") }
+    else if rule.ascii { b.field_str("pattern", "^[\\x00-\\x7F]*$") }
+    if let Some(choices) = rule.one_of {
+        let values = split_vec(choices, "|")
+        defer values.drop()
+        b.begin_field_array("enum")
+        let mut i = 0
+        while i < values.len() {
+            b.elem_str(values[i])
+            i += 1
+        }
+        if nullable { b.elem_null() }
+        b.end_array()
+    }
+    b.end_object()
+    return b.finish()
+}
+
+/// Generate a component from a DTO's field types and @validate attributes.
+pub fn json_schema[T]() -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("type", "object")
+    b.begin_field_object("properties")
+    comptime for f in meta.fields(comptime T) {
+        let mut rule = validate {}
+        comptime if f.has_attr("validate") { rule = f.attr[validate]() ?? validate {} }
+        let mut kind = "object"
+        comptime if f.is_optional {
+            comptime if f.inner_is_string { kind = "string" }
+            else comptime if f.inner_is_float { kind = "number" }
+            else comptime if f.inner_is_numeric { kind = "integer" }
+            else comptime if meta.type_name[f.Element]() == "Vec" { kind = "array" }
+            else comptime if meta.type_name[f.Element]() == "bool" { kind = "boolean" }
+        } else comptime if f.is_string { kind = "string" }
+        else comptime if f.is_float { kind = "number" }
+        else comptime if f.is_numeric { kind = "integer" }
+        else comptime if f.is_vec { kind = "array" }
+        else comptime if f.type_name == "bool" { kind = "boolean" }
+        b.field_raw(f.name, field_schema(kind, rule, f.is_optional))
+    }
+    b.end_object()
+    b.begin_field_array("required")
+    comptime for f in meta.fields(comptime T) {
+        comptime if !f.is_optional { b.elem_str(f.name) }
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
 }

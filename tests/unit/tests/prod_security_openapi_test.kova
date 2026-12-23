@@ -4,7 +4,8 @@ import std.time.{Duration}
 import std.text.{contains, replace_all}
 import std.bytes.{Bytes}
 import std.json.{JsonCursor}
-import web.{OpenApiInfo, RouteMeta, Jwk, Jwks, JwtAuth, jwt_sign, SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
+import std.validate.{validate}
+import web.{json_schema, OpenApiInfo, RouteMeta, Jwk, Jwks, JwtAuth, jwt_sign, SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
 
 @test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
 fn test_clock_pipeline() {
@@ -118,4 +119,25 @@ fn test_contract() {
     for part in expected { assert_msg(contains(doc, part), part) }
     let _ = r.serve_openapi("/openapi.json", info)
     assert_msg(TestApp.new(r).get("/openapi.json").send().body == doc, "snapshot")
+}
+
+pub struct ContractItem {
+    @validate(min_len: 3, max_len: 12)
+    pub name: String,
+    @validate(min: 1, max: 100)
+    pub count: i64,
+    @validate(optional: true, email: true)
+    pub owner: Option[String],
+    @validate(one_of: "new|used")
+    pub state: String,
+    pub active: bool,
+}
+
+@test("JSON Schema reflects validate constraints and optional fields")
+fn test_schema() {
+    let schema = json_schema[ContractItem]()
+    let parts: []String = ["\"minLength\":3", "\"maxLength\":12", "\"minimum\":1", "\"maximum\":100",
+        "\"format\":\"email\"", "\"enum\":[\"new\",\"used\"]", "\"type\":\"boolean\"",
+        "\"required\":[\"name\",\"count\",\"state\",\"active\"]"]
+    for part in parts { assert_msg(contains(schema, part), part) }
 }
