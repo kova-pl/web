@@ -1,8 +1,9 @@
 package web_unit_test
 
 import std.time.{Duration}
-import std.text.{contains}
-import web.{SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
+import std.text.{contains, replace_all}
+import std.bytes.{Bytes}
+import web.{Jwk, Jwks, JwtAuth, jwt_sign, SessionStore, SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response, TestApp, Timeout, VirtualClock}
 
 @test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
 fn test_clock_pipeline() {
@@ -55,4 +56,44 @@ fn test_signed_session() {
     assert_msg(first.body == "user" && contains(first.headers, token + "; Path=/; Max-Age=60; SameSite=Lax; HttpOnly; Secure"), "signed session")
     clock.advance(Duration.from_secs(60))
     assert_msg(req.send().body == "guest", "expired")
+}
+
+@test("EdDSA JWT validates signature, key id, audience, issuer and dates before dispatch")
+fn test_jwt() {
+    let seed = Bytes.from_str("0123456789abcdef0123456789abcdef") catch { assert_msg(false, "seed"); return }
+    defer seed.drop()
+    let Some(key) = Jwk.from_seed("one", seed) else { assert_msg(false, "derive"); return }
+    let keys = Jwks { keys: [key] }
+    let clock = VirtualClock.new(300)
+    defer clock.destroy()
+    let router = Router.new()
+    defer router.destroy()
+    let _ = router.use_middleware(JwtAuth.new(keys, "auth", "api"))
+    let _ = router.get("/", |c: Ctx| -> Response { return Response.ok_json(c.state("jwt_claims") ?? "") })
+    let req = TestApp.new(router).with_clock(clock).get("/")
+    let claims = "{\"iss\":\"auth\",\"aud\":[\"other\",\"api\"],\"iat\":299,\"nbf\":300,\"exp\":301,\"sub\":\"alice\"}"
+    let token = jwt_sign("one", seed, claims) ?? ""
+    let bearer = req.header("Authorization", "Bearer " + token)
+    assert_msg(bearer.send().body == claims, "verified claims")
+    assert_msg(req.send().status == 401, "missing")
+    let wrong = jwt_sign("missing", seed, claims) ?? ""
+    assert_msg(req.header("Authorization", "Bearer " + wrong).send().status == 401, "kid")
+    assert_msg(req.header("Authorization", "Bearer " + token + "A").send().status == 401, "tampering")
+    let invalid: []String = [
+        replace_all(claims, "auth", "unknown"),
+        replace_all(claims, "api", "web"),
+        replace_all(claims, "299", "302"),
+        replace_all(claims, "300", "302"),
+        replace_all(claims, "301", "301,\"exp\":303"),
+    ]
+    for payload in invalid {
+        let signed = jwt_sign("one", seed, payload) ?? ""
+        assert_msg(req.header("Authorization", "Bearer " + signed).send().status == 401, "invalid claims")
+    }
+    let other = Bytes.from_str("abcdef0123456789abcdef0123456789") catch { assert_msg(false, "seed"); return }
+    defer other.drop()
+    let forged = jwt_sign("one", other, claims) ?? ""
+    assert_msg(req.header("Authorization", "Bearer " + forged).send().status == 401, "wrong signing key")
+    clock.advance(Duration.from_secs(1))
+    assert_msg(bearer.send().status == 401, "expired")
 }

@@ -1,6 +1,10 @@
 package web
 
 import context
+import std.crypto.ed25519.{sign, verify, public_key_from_seed}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonBuilder}
 import std.encoding.{ByteString, base64_encode_bytes, base64_decode}
 import std.fmt.{fmt_i64}
 import std.text.{replace_all, parse_i64}
@@ -237,4 +241,163 @@ impl SessionStore {
 pub struct SessionMiddleware {}
 impl SessionMiddleware {
     pub fn new(store: SessionStore) -> Middleware { return Middleware.Sessions(store) }
+}
+
+/// OKP / Ed25519 public JWK, with unpadded base64url x.
+pub struct Jwk {
+    pub kid: String,
+    pub x: String,
+}
+
+impl Jwk {
+    pub fn from_seed(kid: String, seed: Bytes) -> Option[Jwk] {
+        let key = public_key_from_seed(seed) catch { return None }
+        defer key.drop()
+        return Some(Jwk { kid: kid, x: base64url(ByteString.from_bytes(key)) })
+    }
+}
+
+/// Keep the backing key slice alive and immutable for the lifetime of the router.
+pub struct Jwks {
+    pub keys: []Jwk,
+}
+
+impl Jwks {
+    pub fn lookup(self, kid: String) -> Option[Jwk] {
+        let mut found: Option[Jwk] = None
+        for key in self.keys {
+            if key.kid == kid {
+                if found != None { return None }
+                found = Some(key)
+            }
+        }
+        return found
+    }
+}
+
+pub fn jwt_sign(kid: String, seed: Bytes, claims: String) -> Option[String] {
+    if kid == "" { return None }
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("alg", "EdDSA")
+    b.field_str("typ", "JWT")
+    b.field_str("kid", kid)
+    b.end_object()
+    let input = base64url(ByteString.from_str(b.finish())) + "." + base64url(ByteString.from_str(claims))
+    let msg = Bytes.from_str(input) catch { return None }
+    defer msg.drop()
+    let sig = sign(seed, msg) catch { return None }
+    defer sig.drop()
+    return Some(input + "." + base64url(ByteString.from_bytes(sig)))
+}
+
+fn jwt_key_id(encoded: String) -> Option[String] {
+    let Some(bytes) = decode_url(encoded) else { return None }
+    let Some(header) = bytes.as_text() else { return None }
+    let cursor = JsonCursor.new(header)
+    cursor.expect_object_start() catch { return None }
+    let mut kid = ""
+    let mut alg = false
+    let mut typ = false
+    while true {
+        let field = cursor.next_object_field() catch { return None }
+        let Some(name) = field else { break }
+        let value = cursor.read_string() catch { return None }
+        if name == "kid" && kid == "" && value != "" { kid = value }
+        else if name == "alg" && !alg && value == "EdDSA" { alg = true }
+        else if name == "typ" && !typ && value == "JWT" { typ = true }
+        else { return None }
+    }
+    cursor.expect_eof() catch { return None }
+    if !alg || kid == "" { return None }
+    return Some(kid)
+}
+
+pub struct JwtAuth {
+    pub keys: Jwks,
+    pub issuer: String,
+    pub audience: String,
+}
+
+impl JwtAuth {
+    pub fn new(keys: Jwks, issuer: String, audience: String) -> Middleware {
+        return Middleware.Bearer(JwtAuth { keys: keys, issuer: issuer, audience: audience })
+    }
+
+    fn valid(self, claims: String, now: i64) -> bool {
+        let cursor = JsonCursor.new(claims)
+        cursor.expect_object_start() catch { return false }
+        let mut seen = Vec[String].new()
+        defer seen.drop()
+        let mut expires = false
+        let mut issuer = false
+        let mut audience = false
+        while true {
+            let field = cursor.next_object_field() catch { return false }
+            let Some(name) = field else { break }
+            let mut i = 0
+            while i < seen.len() {
+                if seen[i] == name { return false }
+                i += 1
+            }
+            seen.push(name)
+            if name == "exp" || name == "iat" || name == "nbf" {
+                let date = cursor.read_i64() catch { return false }
+                if name == "exp" { expires = now < date }
+                else if date > now { return false }
+            } else if name == "iss" {
+                let value = cursor.read_string() catch { return false }
+                issuer = value == self.issuer
+            } else if name == "aud" {
+                cursor.skip_ws()
+                if cursor.peek_byte() == 91 {
+                    cursor.expect_array_start() catch { return false }
+                    while true {
+                        let more = cursor.next_array_elem() catch { return false }
+                        if !more { break }
+                        let value = cursor.read_string() catch { return false }
+                        if value == self.audience { audience = true }
+                    }
+                } else {
+                    let value = cursor.read_string() catch { return false }
+                    audience = value == self.audience
+                }
+            } else { cursor.skip_value() catch { return false } }
+        }
+        cursor.expect_eof() catch { return false }
+        return expires && issuer && audience
+    }
+
+    pub fn verify_token(self, token: String, now: i64) -> Option[String] {
+        if byte_len(token) > 16384 { return None }
+        let Some((header, rest)) = split_once(token, ".") else { return None }
+        let Some((body, signature)) = split_once(rest, ".") else { return None }
+        let Some(kid) = jwt_key_id(header) else { return None }
+        let Some(key) = self.keys.lookup(kid) else { return None }
+        let Some(x) = decode_url(key.x) else { return None }
+        let Some(raw) = decode_url(signature) else { return None }
+        let pk = x.to_bytes() catch { return None }
+        defer pk.drop()
+        let sig = raw.to_bytes() catch { return None }
+        defer sig.drop()
+        let msg = Bytes.from_str(header + "." + body) catch { return None }
+        defer msg.drop()
+        if !verify(pk, msg, sig) { return None }
+        let Some(bytes) = decode_url(body) else { return None }
+        let Some(claims) = bytes.as_text() else { return None }
+        if !self.valid(claims, now) { return None }
+        return Some(claims)
+    }
+
+    fn apply(self, ctx: Ctx, next: Next) -> Response {
+        let auth = ctx.header("Authorization") ?? ""
+        if starts_with(auth, "Bearer ") {
+            let token = byte_slice(auth, 7, byte_len(auth))
+            if let Some(claims) = self.verify_token(token, ctx.unix_seconds()) {
+                return next.run(ctx.with_state("jwt_claims", claims))
+            }
+        }
+        return Response.text(401, "Unauthorized").with_header("WWW-Authenticate", "Bearer")
+    }
 }
