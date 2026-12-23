@@ -1,0 +1,286 @@
+//! Showcase REST API built on `kova-pl/web`.
+//!
+//! Demonstrates:
+//! - Declarative `Router` + nested `.group("/api/v1")` & `.group("/admin")`
+//! - Both `:id` and `{id}` path parameter syntax
+//! - Capturing closure handlers sharing a concurrent `Mutex`-protected `TaskStore`
+//! - Composable middleware stack:
+//!   `Recovery` + `RequestId` + `AccessLog` + `Cors` + `BodyLimit` + `ConcurrencyLimit` + `Timeout`
+//!   + custom group-scoped Bearer Auth middleware
+//! - Concurrent coroutine `WebServer` with `std.signal` (`SIGINT`/`SIGTERM`) graceful shutdown
+//!
+//! Configuration environment variables:
+//!   KOVA_HOST        Bind address (default: 127.0.0.1)
+//!   KOVA_PORT        Bind port    (default: 8080)
+//!   KOVA_API_TOKEN   Bearer token (default: kova-dev-token)
+//!   KOVA_MAX_BODY    BodyLimit in bytes (default: 4096)
+
+package tasks_api
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.fmt.{fmt_i64}
+import std.process.{env_get}
+import std.text.{parse_i64}
+import std.time.{Duration}
+import std.validate.{validate, Validate}
+import web.{
+    AccessLog, BodyLimit, ConcurrencyLimit, Cors, CorsConfig, Ctx, JsonBody, Middleware, Next,
+    Recovery, RequestId, Response, Router, Timeout, WebError, WebServer,
+}
+import store.{DEFAULT_LIMIT, DEFAULT_PRIORITY, TaskStore, encode_stats, encode_task}
+
+@derive(Json, JsonBody, Validate)
+pub struct UserTag {
+    @validate(non_empty: true, min_len: 2, max_len: 16, ascii_alnum: true)
+    pub name: String,
+}
+
+@derive(Json, JsonBody, Validate)
+pub struct CreateUser {
+    @validate(min_len: 3, max_len: 20, ascii: true)
+    pub username: String,
+    @validate(email: true)
+    pub email: String,
+    @validate(min: 18, max: 120)
+    pub age: i64,
+    @validate(one_of: "admin|member|viewer")
+    pub role: String,
+    @validate(optional: true, min_len: 2, max_len: 24)
+    pub nickname: Option[String],
+    @validate(nested: true, min_len: 1)
+    pub tags: Vec[UserTag],
+}
+
+extern "C" fn fflush(stream: i64) -> i32
+
+fn map_json_err(err: JsonDecodeErr) -> WebError {
+    return match err {
+        JsonDecodeErr.UnexpectedEof => WebError.BadRequest("malformed JSON: unexpected EOF"),
+        JsonDecodeErr.InvalidSyntax => WebError.BadRequest("malformed JSON syntax"),
+        JsonDecodeErr.InvalidEscape => WebError.BadRequest("malformed JSON string escape"),
+        JsonDecodeErr.InvalidNumber => WebError.BadRequest("malformed JSON number"),
+        JsonDecodeErr.TypeMismatch => WebError.BadRequest("JSON field type mismatch"),
+        JsonDecodeErr.MissingField => WebError.BadRequest("missing required JSON field"),
+        JsonDecodeErr.TrailingGarbage => WebError.BadRequest("malformed JSON trailing data"),
+        JsonDecodeErr.MaxDepthExceeded => WebError.BadRequest("malformed JSON nesting too deep"),
+    }
+}
+
+/// Custom capturing Bearer Auth middleware closure.
+fn require_bearer(expected_token: String) -> Middleware {
+    return |ctx: Ctx, next: Next| -> Response {
+        let Some(auth) = ctx.header("authorization") else {
+            return Response.error(WebError.Unauthorized("missing Authorization header"))
+        }
+        if auth != "Bearer " + expected_token {
+            return Response.error(WebError.Unauthorized("invalid bearer token"))
+        }
+        return next.run(ctx.with_state("auth_subject", "api-client"))
+    }
+}
+
+fn handle_create_task(app: TaskStore, ctx: Ctx, max_body: i64) -> Result[Response, WebError] {
+    let body = ctx.body_text(max_body)?
+    let cursor = JsonCursor.new(body)
+    cursor.expect_object_start() catch err { return Err(map_json_err(err)) }
+
+    let mut has_title = false
+    let mut title = ""
+    let mut description = ""
+    let mut status = "todo"
+    let mut priority = DEFAULT_PRIORITY
+
+    while true {
+        let field = cursor.next_object_field() catch err { return Err(map_json_err(err)) }
+        let Some(key) = field else { break }
+        if key == "title" {
+            title = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            has_title = true
+        } else if key == "description" {
+            description = cursor.read_string() catch err { return Err(map_json_err(err)) }
+        } else if key == "status" {
+            status = cursor.read_string() catch err { return Err(map_json_err(err)) }
+        } else if key == "priority" {
+            priority = cursor.read_i64() catch err { return Err(map_json_err(err)) }
+        } else {
+            cursor.skip_value() catch err { return Err(map_json_err(err)) }
+        }
+    }
+    cursor.expect_eof() catch err { return Err(map_json_err(err)) }
+    if !has_title {
+        return Err(WebError.UnprocessableEntity("missing required field: title"))
+    }
+
+    let task = app.create(title, description, status, priority)?
+    return Ok(Response.created_json(encode_task(task)))
+}
+
+fn handle_list_tasks(app: TaskStore, ctx: Ctx) -> Result[Response, WebError] {
+    let status_filter = ctx.query("status")
+    let limit = (ctx.query_i64("limit")?) ?? DEFAULT_LIMIT
+    let offset = (ctx.query_i64("offset")?) ?? 0
+    let body = app.list_json(status_filter, limit, offset)?
+    return Ok(Response.ok_json(body))
+}
+
+fn handle_get_task(app: TaskStore, ctx: Ctx) -> Result[Response, WebError] {
+    let id = ctx.param_i64("id")?
+    let task = app.get(id)?
+    return Ok(Response.ok_json(encode_task(task)))
+}
+
+fn handle_patch_task(app: TaskStore, ctx: Ctx, max_body: i64) -> Result[Response, WebError] {
+    let id = ctx.param_i64("id")?
+    let body = ctx.body_text(max_body)?
+    let cursor = JsonCursor.new(body)
+    cursor.expect_object_start() catch err { return Err(map_json_err(err)) }
+
+    let mut version: i64 = 0
+    let mut title: Option[String] = None
+    let mut description: Option[String] = None
+    let mut status: Option[String] = None
+    let mut priority: Option[i64] = None
+
+    while true {
+        let field = cursor.next_object_field() catch err { return Err(map_json_err(err)) }
+        let Some(key) = field else { break }
+        if key == "version" {
+            version = cursor.read_i64() catch err { return Err(map_json_err(err)) }
+        } else if key == "title" {
+            let v = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            title = Some(v)
+        } else if key == "description" {
+            let v = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            description = Some(v)
+        } else if key == "status" {
+            let v = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            status = Some(v)
+        } else if key == "priority" {
+            let v = cursor.read_i64() catch err { return Err(map_json_err(err)) }
+            priority = Some(v)
+        } else {
+            cursor.skip_value() catch err { return Err(map_json_err(err)) }
+        }
+    }
+    cursor.expect_eof() catch err { return Err(map_json_err(err)) }
+
+    let task = app.update(id, version, title, description, status, priority)?
+    return Ok(Response.ok_json(encode_task(task)))
+}
+
+fn handle_delete_task(app: TaskStore, ctx: Ctx) -> Result[Response, WebError] {
+    let id = ctx.param_i64("id")?
+    app.delete(id)?
+    return Ok(Response.no_content())
+}
+
+fn parse_port(raw: String) -> Option[u16] {
+    let Some(val) = parse_i64(raw) else { return None }
+    if val < 0 || val > 65535 { return None }
+    return Some(builtin.truncate[u16](val))
+}
+
+@io
+pub fn build_router(app: TaskStore, api_token: String, max_body: i64) -> Router {
+    let router = Router.new()
+
+    // Global middleware pipeline
+    let _ = router.use_middleware(Recovery.new())
+    let _ = router.use_middleware(RequestId.new())
+    let _ = router.use_middleware(AccessLog.new())
+    let _ = router.use_middleware(Cors.new(CorsConfig.permissive()))
+    let _ = router.use_middleware(BodyLimit.new(max_body))
+    let _ = router.use_middleware(ConcurrencyLimit.new(256))
+    let _ = router.use_middleware(Timeout.new(Duration.from_secs(10)))
+
+    // Public health endpoint (no auth required)
+    let _ = router.get("/healthz", |ctx: Ctx| -> Response {
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_object()
+        b.field_str("status", "ok")
+        b.field_str("request_id", ctx.request_id)
+        b.end_object()
+        return Response.ok_json(b.finish())
+    })
+
+    // Authenticated `/api/v1` route group showcasing both `:id` and `{id}` syntax
+    let mut v1 = router.group("/api/v1")
+    v1 = v1.use_middleware(require_bearer(api_token))
+
+    let _ = v1.get_try("/tasks", |ctx: Ctx| -> Result[Response, WebError] {
+        return handle_list_tasks(app, ctx)
+    })
+    let _ = v1.post_try("/tasks", |ctx: Ctx| -> Result[Response, WebError] {
+        return handle_create_task(app, ctx, max_body)
+    })
+    // Colon syntax `:id`
+    let _ = v1.get_try("/tasks/:id", |ctx: Ctx| -> Result[Response, WebError] {
+        return handle_get_task(app, ctx)
+    })
+    // Brace syntax `{id}`
+    let _ = v1.patch_try("/tasks/{id}", |ctx: Ctx| -> Result[Response, WebError] {
+        return handle_patch_task(app, ctx, max_body)
+    })
+    let _ = v1.delete_try("/tasks/:id", |ctx: Ctx| -> Result[Response, WebError] {
+        return handle_delete_task(app, ctx)
+    })
+    let _ = v1.get("/stats", |ctx: Ctx| -> Response {
+        let subject = ctx.state("auth_subject") ?? "unknown"
+        return Response.ok_json(encode_stats(app.stats())).with_header("X-Auth-Subject", subject)
+    })
+    let _ = v1.post_try("/users", |ctx: Ctx| -> Result[Response, WebError] {
+        let input = ctx.json_valid[CreateUser]()?
+        return Ok(Response.created_json(input.to_json()))
+    })
+
+    return router
+}
+
+fn main() -> i64 {
+    let host = env_get("KOVA_HOST") ?? "127.0.0.1"
+    let api_token = env_get("KOVA_API_TOKEN") ?? "kova-dev-token"
+
+    let port: u16 = match env_get("KOVA_PORT") {
+        Some(raw) => {
+            if raw == "" { 8080 } else {
+                let Some(p) = parse_port(raw) else {
+                    eprintln("invalid KOVA_PORT: " + raw)
+                    return 1
+                }
+                p
+            }
+        },
+        None => 8080,
+    }
+
+    let max_body: i64 = match env_get("KOVA_MAX_BODY") {
+        Some(raw) => parse_i64(raw) ?? 4096,
+        None => 4096,
+    }
+
+    let store = TaskStore.new()
+    defer store.destroy()
+
+    let app_router = build_router(store, api_token, max_body)
+    defer app_router.destroy()
+
+    let server = WebServer.new(app_router)
+        .bind(host, port)
+        .with_max_body(max_body)
+        .with_wire_max_body(max_body + 65536)
+        .with_keep_alive(true)
+        .with_workers(4)
+        .with_drain_timeout(Duration.from_secs(3))
+        .on_ready(|bound_host: String, bound_port: u16| -> void {
+            println("ready host=" + bound_host + " port=" + fmt_i64(builtin.to[i64](bound_port)))
+            let _ = unsafe { fflush(0) }
+        })
+
+    server.serve() catch _ {
+        eprintln("server exited with error")
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,521 @@
+//! Declarative HTTP Router, nested Route Groups (`.group()`), `:id` / `{id}` / `*wild`
+//! path parameter matching, capturing closure handlers, and automatic `404` / `405` + `Allow`.
+
+package web
+
+import std.collections.{Vec}
+import std.http.types.{HttpMethod, HttpRequest}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
+import context
+import middleware
+
+extern "C" fn calloc(count: i64, size: i64) -> i64
+extern "C" fn free(p: i64) -> void
+
+struct RouteEntry {
+    method: HttpMethod,
+    pattern: String,
+    handler: Handler,
+    mw_start: i64,
+    mw_len: i64,
+}
+
+struct RouterCore {
+    routes: Vec[RouteEntry],
+    global_mws: Vec[Middleware],
+    group_mws: Vec[Middleware],
+}
+
+fn router_core_ptr(addr: i64) -> *mut RouterCore {
+    return unsafe { ptr.from_addr[*mut RouterCore](builtin.lossy_to[usize](addr)) }
+}
+
+fn method_bit(method: HttpMethod) -> i64 {
+    return match method {
+        HttpMethod.Get => 1,
+        HttpMethod.Post => 2,
+        HttpMethod.Put => 4,
+        HttpMethod.Patch => 8,
+        HttpMethod.Delete => 16,
+        HttpMethod.Head => 32,
+        HttpMethod.Options => 64,
+        HttpMethod.Connect => 128,
+        HttpMethod.Trace => 256,
+    }
+}
+
+fn format_allow_header(mask: i64) -> String {
+    let order: []HttpMethod = [
+        HttpMethod.Get,
+        HttpMethod.Post,
+        HttpMethod.Put,
+        HttpMethod.Patch,
+        HttpMethod.Delete,
+        HttpMethod.Head,
+        HttpMethod.Options,
+        HttpMethod.Connect,
+        HttpMethod.Trace,
+    ]
+    let mut allow = ""
+    for m in order {
+        if (mask & method_bit(m)) != 0 {
+            allow = if allow == "" { m.as_str() } else { allow + ", " + m.as_str() }
+        }
+    }
+    return allow
+}
+
+fn join_route_path(prefix: String, sub: String) -> String {
+    let p_len = byte_len(prefix)
+    let s_len = byte_len(sub)
+    if p_len == 0 || prefix == "/" {
+        if s_len == 0 { return "/" }
+        return if starts_with(sub, "/") { sub } else { "/" + sub }
+    }
+    let clean_prefix = if byte_at(prefix, p_len - 1) == 47 {
+        byte_slice(prefix, 0, p_len - 1)
+    } else {
+        prefix
+    }
+    if s_len == 0 || sub == "/" {
+        return clean_prefix
+    }
+    let clean_sub = if starts_with(sub, "/") {
+        sub
+    } else {
+        "/" + sub
+    }
+    return clean_prefix + clean_sub
+}
+
+fn segment_end(text: String, start: i64, size: i64) -> i64 {
+    return find_byte_offset(text, "/", start) ?? size
+}
+
+fn range_eq(left: String, l_start: i64, l_end: i64, right: String, r_start: i64, r_end: i64) -> bool {
+    let n = l_end - l_start
+    if n != r_end - r_start { return false }
+    let mut i = 0
+    while i < n {
+        if byte_at(left, l_start + i) != byte_at(right, r_start + i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Scores `path` against `pattern` without allocating, returning `-1` on mismatch:
+/// - Literal segments (score +3)
+/// - Colon parameters `:id` (score +1)
+/// - Brace parameters `{id}` (score +1)
+/// - Catch-all wildcards `*rest` at the final segment (score +0)
+fn match_route_score(pattern: String, path: String) -> i64 {
+    if pattern == "*" {
+        return if path == "*" { 0 } else { -1 }
+    }
+    if !starts_with(pattern, "/") || !starts_with(path, "/") {
+        return -1
+    }
+    let pat_len = byte_len(pattern)
+    let path_len = byte_len(path)
+    if pat_len == 1 && path_len == 1 {
+        return 3
+    }
+    let mut p = 1
+    let mut a = 1
+    let mut score: i64 = 1
+
+    while true {
+        let p_end = segment_end(pattern, p, pat_len)
+        let a_end = segment_end(path, a, path_len)
+        let seg_len = p_end - p
+        let first = if seg_len > 0 { byte_at(pattern, p) } else { 0 }
+
+        // Wildcard `*name` must be the final segment.
+        if first == 42 {
+            return if p_end == pat_len && seg_len > 1 { score } else { -1 }
+        }
+
+        // Colon parameter `:name`
+        if first == 58 {
+            if seg_len <= 1 || a == a_end {
+                return -1
+            }
+            score += 1
+        } else if first == 123 && seg_len >= 3 && byte_at(pattern, p_end - 1) == 125 {
+            // Brace parameter `{name}`
+            if a == a_end {
+                return -1
+            }
+            score += 1
+        } else {
+            // Literal segment
+            if !range_eq(pattern, p, p_end, path, a, a_end) {
+                return -1
+            }
+            score += 3
+        }
+
+        if p_end == pat_len || a_end == path_len {
+            return if p_end == pat_len && a_end == path_len { score } else { -1 }
+        }
+        p = p_end + 1
+        a = a_end + 1
+    }
+}
+
+struct RouteLookup {
+    matched_index: i64,
+    pattern: String,
+    allowed_mask: i64,
+}
+
+/// Declarative HTTP router with global middleware, nested route groups, and capturing closures.
+///
+/// Copies of `Router` are lightweight handles to the same route table, enabling lock-free
+/// sharing across concurrent connection coroutines once serving starts.
+/// Call `router.destroy()` once all serving tasks have completed.
+pub struct Router {
+    base: i64,
+    addr: i64,
+}
+
+impl Router {
+    @io
+    pub fn new() -> Router {
+        let align = alignof[RouterCore]()
+        let base = unsafe { calloc(1, sizeof[RouterCore]() + align) }
+        assert_msg(base != 0, "web.Router: out of memory")
+        let addr = (base + align - 1) & -align
+        let p = router_core_ptr(addr)
+        unsafe {
+            *p = RouterCore {
+                routes: Vec[RouteEntry].new(),
+                global_mws: Vec[Middleware].new(),
+                group_mws: Vec[Middleware].new(),
+            }
+        }
+        return Router { base: base, addr: addr }
+    }
+
+    /// Registers a global middleware executed around every request (in registration order).
+    pub fn use_middleware(self, mw: Middleware) -> Router {
+        let p = router_core_ptr(self.addr)
+        unsafe { (*p).global_mws.push(mw) }
+        return self
+    }
+
+    /// Concise alias for `use_middleware`.
+    pub fn layer(self, mw: Middleware) -> Router {
+        return self.use_middleware(mw)
+    }
+
+    /// Creates a route group sharing a URL prefix and optional group-scoped middlewares.
+    pub fn group(self, prefix: String) -> RouteGroup {
+        return RouteGroup {
+            router: self,
+            prefix: join_route_path("", prefix),
+            mw_start: 0,
+            mw_len: 0,
+        }
+    }
+
+    /// Registers a route for an explicit `HttpMethod` and pattern (`:id`, `{id}`, `*wild`).
+    pub fn route(self, method: HttpMethod, pattern: String, handler: Handler) -> Router {
+        let full = join_route_path("", pattern)
+        let p = router_core_ptr(self.addr)
+        unsafe {
+            (*p).routes.push(RouteEntry {
+                method: method,
+                pattern: full,
+                handler: handler,
+                mw_start: 0,
+                mw_len: 0,
+            })
+        }
+        return self
+    }
+
+    pub fn get(self, pattern: String, handler: Handler) -> Router {
+        return self.route(HttpMethod.Get, pattern, handler)
+    }
+
+    pub fn post(self, pattern: String, handler: Handler) -> Router {
+        return self.route(HttpMethod.Post, pattern, handler)
+    }
+
+    pub fn put(self, pattern: String, handler: Handler) -> Router {
+        return self.route(HttpMethod.Put, pattern, handler)
+    }
+
+    pub fn patch(self, pattern: String, handler: Handler) -> Router {
+        return self.route(HttpMethod.Patch, pattern, handler)
+    }
+
+    pub fn delete(self, pattern: String, handler: Handler) -> Router {
+        return self.route(HttpMethod.Delete, pattern, handler)
+    }
+
+    pub fn head(self, pattern: String, handler: Handler) -> Router {
+        return self.route(HttpMethod.Head, pattern, handler)
+    }
+
+    pub fn options(self, pattern: String, handler: Handler) -> Router {
+        return self.route(HttpMethod.Options, pattern, handler)
+    }
+
+    /// Fallible route helpers (`fn(Ctx) -> Result[Response, WebError]`).
+    pub fn get_try(self, pattern: String, handler: TryHandler) -> Router {
+        return self.get(pattern, try_handler(handler))
+    }
+
+    pub fn post_try(self, pattern: String, handler: TryHandler) -> Router {
+        return self.post(pattern, try_handler(handler))
+    }
+
+    pub fn put_try(self, pattern: String, handler: TryHandler) -> Router {
+        return self.put(pattern, try_handler(handler))
+    }
+
+    pub fn patch_try(self, pattern: String, handler: TryHandler) -> Router {
+        return self.patch(pattern, try_handler(handler))
+    }
+
+    pub fn delete_try(self, pattern: String, handler: TryHandler) -> Router {
+        return self.delete(pattern, try_handler(handler))
+    }
+
+    pub fn route_count(self) -> i64 {
+        let p = router_core_ptr(self.addr)
+        return unsafe { (*p).routes.len() }
+    }
+
+    fn global_mw_len(self) -> i64 {
+        let p = router_core_ptr(self.addr)
+        return unsafe { (*p).global_mws.len() }
+    }
+
+    fn global_mw_at(self, index: i64) -> Middleware {
+        let p = router_core_ptr(self.addr)
+        return unsafe { (*p).global_mws[index] }
+    }
+
+    fn group_mw_at(self, index: i64) -> Middleware {
+        let p = router_core_ptr(self.addr)
+        return unsafe { (*p).group_mws[index] }
+    }
+
+    fn route_at(self, index: i64) -> RouteEntry {
+        let p = router_core_ptr(self.addr)
+        return unsafe { (*p).routes[index] }
+    }
+
+    fn lookup(self, method: Option[HttpMethod], path: String) -> RouteLookup {
+        let count = self.route_count()
+        let mut best_index: i64 = -1
+        let mut best_score: i64 = -1
+        let mut best_pattern = ""
+        let mut allowed_mask: i64 = 0
+
+        let mut i = 0
+        while i < count {
+            let entry = self.route_at(i)
+            let score = match_route_score(entry.pattern, path)
+            if score >= 0 {
+                allowed_mask = allowed_mask | method_bit(entry.method)
+                if Some(entry.method) == method && score > best_score {
+                    best_score = score
+                    best_index = i
+                    best_pattern = entry.pattern
+                }
+            }
+            i += 1
+        }
+        return RouteLookup {
+            matched_index: best_index,
+            pattern: best_pattern,
+            allowed_mask: allowed_mask,
+        }
+    }
+
+    /// Dispatches an owned `HttpRequest` through global middlewares, route matching,
+    /// group middlewares, and the matched handler (or automatic `404` / `405 + Allow`).
+    @io
+    pub fn handle(self, move request: HttpRequest) -> Response {
+        let ctx = Ctx.from_request(move request, RouteParams.empty())
+        return self.handle_ctx(ctx)
+    }
+
+    /// Dispatches a pre-built `Ctx` (useful for in-process unit testing).
+    @io
+    pub fn handle_ctx(self, ctx: Ctx) -> Response {
+        let global_len = self.global_mw_len()
+        let router_copy = self
+        let terminal: Handler = |req_ctx: Ctx| -> Response {
+            return router_copy.dispatch_matched(req_ctx)
+        }
+        if global_len == 0 {
+            return terminal(ctx)
+        }
+        let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
+            return router_copy.global_mw_at(idx)
+        }
+        return run_indexed_pipeline(global_len, fetch, terminal, ctx)
+    }
+
+    fn dispatch_matched(self, ctx: Ctx) -> Response {
+        let lookup = self.lookup(ctx.method_kind(), ctx.path())
+
+        if lookup.matched_index < 0 {
+            if lookup.allowed_mask != 0 {
+                let allow = format_allow_header(lookup.allowed_mask)
+                return Response.error(WebError.MethodNotAllowed(
+                    "HTTP method " + ctx.method() + " not allowed for " + ctx.path()
+                )).with_header("Allow", allow)
+            }
+            return Response.error(WebError.NotFound(
+                "route not found: " + ctx.path()
+            ))
+        }
+
+        let entry = self.route_at(lookup.matched_index)
+        let routed_ctx = ctx.with_params(RouteParams.from_match(lookup.pattern, ctx.path()))
+        if entry.mw_len == 0 {
+            return (entry.handler)(routed_ctx)
+        }
+        let router_copy = self
+        let start = entry.mw_start
+        let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
+            return router_copy.group_mw_at(start + idx)
+        }
+        return run_indexed_pipeline(entry.mw_len, fetch, entry.handler, routed_ctx)
+    }
+
+    fn append_group_middleware(self, prev_start: i64, prev_len: i64, mw: Middleware) -> (i64, i64) {
+        let p = router_core_ptr(self.addr)
+        let new_start = unsafe { (*p).group_mws.len() }
+        let mut i = 0
+        while i < prev_len {
+            let existing = unsafe { (*p).group_mws[prev_start + i] }
+            unsafe { (*p).group_mws.push(existing) }
+            i += 1
+        }
+        unsafe { (*p).group_mws.push(mw) }
+        return (new_start, prev_len + 1)
+    }
+
+    fn add_grouped_route(self, method: HttpMethod, full_pattern: String, handler: Handler,
+        mw_start: i64, mw_len: i64) -> void {
+        let p = router_core_ptr(self.addr)
+        unsafe {
+            (*p).routes.push(RouteEntry {
+                method: method,
+                pattern: full_pattern,
+                handler: handler,
+                mw_start: mw_start,
+                mw_len: mw_len,
+            })
+        }
+    }
+
+    /// Releases route table and middleware storage. Call once after serving completes.
+    @io
+    pub fn destroy(self) -> void {
+        if self.base == 0 { return }
+        let p = router_core_ptr(self.addr)
+        unsafe {
+            (*p).routes.drop()
+            (*p).global_mws.drop()
+            (*p).group_mws.drop()
+            free(self.base)
+        }
+    }
+}
+
+/// Prefixed route group supporting nested `.group(...)` and group-scoped middlewares.
+pub struct RouteGroup {
+    router: Router,
+    prefix: String,
+    mw_start: i64,
+    mw_len: i64,
+}
+
+impl RouteGroup {
+    /// Appends a middleware scoped strictly to routes registered on this group (and its children).
+    pub fn use_middleware(mut self, mw: Middleware) -> RouteGroup {
+        let (next_start, next_len) = self.router.append_group_middleware(self.mw_start, self.mw_len, mw)
+        self.mw_start = next_start
+        self.mw_len = next_len
+        return self
+    }
+
+    /// Concise alias for `use_middleware`.
+    pub fn layer(mut self, mw: Middleware) -> RouteGroup {
+        return self.use_middleware(mw)
+    }
+
+    /// Creates a nested sub-group inheriting this group's prefix and middlewares.
+    pub fn group(self, sub_prefix: String) -> RouteGroup {
+        return RouteGroup {
+            router: self.router,
+            prefix: join_route_path(self.prefix, sub_prefix),
+            mw_start: self.mw_start,
+            mw_len: self.mw_len,
+        }
+    }
+
+    pub fn route(self, method: HttpMethod, pattern: String, handler: Handler) -> RouteGroup {
+        let full = join_route_path(self.prefix, pattern)
+        self.router.add_grouped_route(method, full, handler, self.mw_start, self.mw_len)
+        return self
+    }
+
+    pub fn get(self, pattern: String, handler: Handler) -> RouteGroup {
+        return self.route(HttpMethod.Get, pattern, handler)
+    }
+
+    pub fn post(self, pattern: String, handler: Handler) -> RouteGroup {
+        return self.route(HttpMethod.Post, pattern, handler)
+    }
+
+    pub fn put(self, pattern: String, handler: Handler) -> RouteGroup {
+        return self.route(HttpMethod.Put, pattern, handler)
+    }
+
+    pub fn patch(self, pattern: String, handler: Handler) -> RouteGroup {
+        return self.route(HttpMethod.Patch, pattern, handler)
+    }
+
+    pub fn delete(self, pattern: String, handler: Handler) -> RouteGroup {
+        return self.route(HttpMethod.Delete, pattern, handler)
+    }
+
+    pub fn head(self, pattern: String, handler: Handler) -> RouteGroup {
+        return self.route(HttpMethod.Head, pattern, handler)
+    }
+
+    pub fn options(self, pattern: String, handler: Handler) -> RouteGroup {
+        return self.route(HttpMethod.Options, pattern, handler)
+    }
+
+    pub fn get_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
+        return self.get(pattern, try_handler(handler))
+    }
+
+    pub fn post_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
+        return self.post(pattern, try_handler(handler))
+    }
+
+    pub fn put_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
+        return self.put(pattern, try_handler(handler))
+    }
+
+    pub fn patch_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
+        return self.patch(pattern, try_handler(handler))
+    }
+
+    pub fn delete_try(self, pattern: String, handler: TryHandler) -> RouteGroup {
+        return self.delete(pattern, try_handler(handler))
+    }
+}

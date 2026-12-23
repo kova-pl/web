@@ -1,0 +1,19 @@
+# Build outputs & temporary files
+build/
+.kova-cache/
+.kova-deps/
+kova.lock
+mod.lock
+*.o
+*.a
+*.so
+*.dylib
+*.out
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.DS_Store
+tasks_api_bin
+web_unit_test_bin

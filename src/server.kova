@@ -1,0 +1,246 @@
+//! Concurrent coroutine HTTP server with `std.task` per-connection dispatch
+//! and `std.signal` (`SIGINT` / `SIGTERM`) graceful shutdown draining.
+
+package web
+
+import std.http.types.{HttpErr, HttpLimits, HttpTimeouts}
+import std.http.wire.{HttpKeepAliveConn}
+import std.http.server.{HttpServer, ServerShutdown}
+import std.signal.{ShutdownSignal}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline, Duration}
+import context
+import router
+
+const DEFAULT_MAX_BODY_BYTES: i64 = 1048576
+const DEFAULT_WIRE_OVERHEAD_BYTES: i64 = 262144
+const DEFAULT_WORKERS: i64 = 4
+const DEFAULT_MAX_TASKS: i64 = 1024
+const DEFAULT_READ_HEADER_NS: u64 = 15000000000
+const DEFAULT_IDLE_NS: u64 = 30000000000
+
+/// Builder and runtime for a concurrent HTTP/1.1 keep-alive server backed by
+/// Kova virtual threads (`TaskMgr` / `TaskScope`) and `ServerShutdown`.
+pub struct WebServer {
+    router: Router,
+    host: String,
+    port: u16,
+    max_body_bytes: i64,
+    wire_max_body_bytes: i64,
+    keep_alive: bool,
+    workers: i64,
+    max_tasks: i64,
+    timeouts: HttpTimeouts,
+    drain_timeout: Duration,
+    graceful_shutdown: bool,
+    ready_hook: Option[fn(String, u16) -> void],
+}
+
+fn serve_connection(move conn: HttpKeepAliveConn, app: Router, timeouts: HttpTimeouts,
+    max_body_bytes: i64, keep_alive: bool) -> void {
+    defer conn.close()
+    conn.set_timeouts(timeouts)
+    while true {
+        let readable = conn.wait_readable() catch { return }
+        if !readable { return }
+
+        let next = conn.next_request() catch err {
+            match err {
+                HttpErr.MessageTooLarge => {
+                    let mut too_large = Response.error(
+                        WebError.PayloadTooLarge("request body exceeds server wire limit")
+                    ).into_http_response()
+                    defer too_large.body.drop()
+                    conn.respond(mut too_large, false) catch {}
+                },
+                _ => {},
+            }
+            return
+        }
+        let Some(move request) = next else { return }
+        let body_len = request.body.len()
+        let resp = if max_body_bytes >= 0 && body_len > max_body_bytes {
+            let candidate = app.handle(move request)
+            if candidate.status == 413 {
+                candidate
+            } else {
+                Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
+            }
+        } else {
+            app.handle(move request)
+        }
+
+        let mut wire_resp = resp.into_http_response()
+        let send_res = conn.respond(mut wire_resp, keep_alive)
+        wire_resp.body.drop()
+        send_res catch { return }
+
+        if !keep_alive {
+            return
+        }
+    }
+}
+
+impl WebServer {
+    /// Creates a new `WebServer` with sensible production defaults:
+    /// - `127.0.0.1:8080`, keep-alive enabled, 4 worker threads, 1024 concurrent tasks,
+    ///   1 MiB body limit, 5s graceful drain timeout, `SIGINT`/`SIGTERM` shutdown enabled.
+    pub fn new(app: Router) -> WebServer {
+        return WebServer {
+            router: app,
+            host: "127.0.0.1",
+            port: 8080,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            wire_max_body_bytes: 0,
+            keep_alive: true,
+            workers: DEFAULT_WORKERS,
+            max_tasks: DEFAULT_MAX_TASKS,
+            timeouts: HttpTimeouts {
+                read_header_ns: DEFAULT_READ_HEADER_NS,
+                idle_ns: DEFAULT_IDLE_NS,
+            },
+            drain_timeout: Duration.from_secs(5),
+            graceful_shutdown: true,
+            ready_hook: None,
+        }
+    }
+
+    pub fn bind(mut self, host: String, port: u16) -> WebServer {
+        self.host = host
+        self.port = port
+        return self
+    }
+
+    /// Sets the maximum accepted request body size in bytes.
+    pub fn with_max_body(mut self, bytes: i64) -> WebServer {
+        self.max_body_bytes = if bytes < 0 { 0 } else { bytes }
+        return self
+    }
+
+    /// Overrides the low-level transport wire limit (defaults above `max_body_bytes`
+    /// so `BodyLimit` middleware can respond with a structured JSON `413`).
+    pub fn with_wire_max_body(mut self, bytes: i64) -> WebServer {
+        self.wire_max_body_bytes = if bytes < 0 { 0 } else { bytes }
+        return self
+    }
+
+    pub fn with_keep_alive(mut self, enabled: bool) -> WebServer {
+        self.keep_alive = enabled
+        return self
+    }
+
+    pub fn with_workers(mut self, workers: i64) -> WebServer {
+        self.workers = if workers > 0 { workers } else { 1 }
+        return self
+    }
+
+    pub fn with_max_tasks(mut self, max_tasks: i64) -> WebServer {
+        self.max_tasks = if max_tasks > 0 { max_tasks } else { 64 }
+        return self
+    }
+
+    pub fn with_timeouts(mut self, timeouts: HttpTimeouts) -> WebServer {
+        self.timeouts = timeouts
+        return self
+    }
+
+    pub fn with_drain_timeout(mut self, timeout: Duration) -> WebServer {
+        self.drain_timeout = timeout
+        return self
+    }
+
+    pub fn with_graceful_shutdown(mut self, enabled: bool) -> WebServer {
+        self.graceful_shutdown = enabled
+        return self
+    }
+
+    /// Registers a callback invoked after socket bind and signal setup complete,
+    /// receiving `(bound_host, bound_port)`.
+    pub fn on_ready(mut self, hook: fn(String, u16) -> void) -> WebServer {
+        self.ready_hook = Some(hook)
+        return self
+    }
+
+    fn effective_wire_limit(self) -> i64 {
+        if self.wire_max_body_bytes > 0 {
+            return self.wire_max_body_bytes
+        }
+        let extra = self.max_body_bytes + DEFAULT_WIRE_OVERHEAD_BYTES
+        return if extra > self.max_body_bytes { extra } else { self.max_body_bytes }
+    }
+
+    /// Binds the TCP listener, spawns a coroutine per accepted connection, and serves
+    /// until `SIGINT`/`SIGTERM` triggers a graceful drain (or external shutdown).
+    @io
+    pub fn serve(self) -> Result[void, HttpErr] {
+        let shutdown = ServerShutdown.create()?
+        defer shutdown.close()
+        return self.serve_with_shutdown(shutdown)
+    }
+
+    /// Runs the server controlled by an explicit `ServerShutdown` coordinator.
+    /// When `graceful_shutdown` is enabled, `SIGINT`/`SIGTERM` also signals `shutdown`.
+    @io
+    pub fn serve_with_shutdown(self, shutdown: ServerShutdown) -> Result[void, HttpErr] {
+        let mut listener = HttpServer.bind(self.host, self.port)?
+        listener = listener.with_limits(HttpLimits { body_bytes: self.effective_wire_limit() })
+        defer listener.close()
+
+        let bound_port = listener.port()
+        let manager = TaskMgr.isolated(self.workers, self.max_tasks)
+        defer manager.destroy()
+
+        let sig_scope = TaskScope.new(manager, Deadline.none())
+        let mut sig_watcher: Option[ShutdownSignal] = None
+        if self.graceful_shutdown {
+            if let Ok(watcher) = ShutdownSignal.watch() {
+                sig_watcher = Some(watcher)
+                let drain_timeout = self.drain_timeout
+                sig_scope.spawn(move || {
+                    match watcher.wait() {
+                        Ok(_) => {
+                            shutdown.signal(Deadline.after(drain_timeout))
+                        },
+                        Err(_) => {},
+                    }
+                }) catch {}
+            }
+        }
+
+        if let Some(hook) = self.ready_hook {
+            hook(self.host, bound_port)
+        }
+
+        let peers = TaskScope.new(manager, Deadline.none())
+        let app = self.router
+        let timeouts = self.timeouts
+        let max_body = self.max_body_bytes
+        let keep_alive = self.keep_alive
+
+        while true {
+            let next_conn = listener.accept_until(shutdown) catch err {
+                match err {
+                    HttpErr.Canceled => { break },
+                    _ => { continue },
+                }
+            }
+            let Some(move conn) = next_conn else { break }
+            peers.spawn(move || {
+                serve_connection(move conn, app, timeouts, max_body, keep_alive)
+            }) catch _ {
+            }
+        }
+
+        shutdown.wait_drained() catch {}
+        peers.join() catch {}
+        peers.destroy()
+
+        if let Some(watcher) = sig_watcher {
+            watcher.close()
+        }
+        sig_scope.join() catch {}
+        sig_scope.destroy()
+
+        return Ok(void)
+    }
+}

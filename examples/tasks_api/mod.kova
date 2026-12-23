@@ -1,0 +1,8 @@
+Mod {
+    name: "tasks_api",
+    version: "0.1.0",
+    allow_experimental: ["std.http", "std.signal", "std.validate"],
+    deps: {
+        web: { path: "../.." },
+    },
+}

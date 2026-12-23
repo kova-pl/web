@@ -1,0 +1,42 @@
+//! `kova-pl/web` — High-level production HTTP web framework for Kova.
+//!
+//! Built on top of `std.http`, `std.task`, `std.sync`, and `std.signal`:
+//! - `context`: Request context (`Ctx`), typed extractors, `Response` builders, `WebError`
+//! - `middleware`: Composable `Middleware` / `Next` pipeline (`RequestId`, `AccessLog`,
+//!   `Recovery`, `BodyLimit`, `Cors`, `ConcurrencyLimit`, `Timeout`, custom closures)
+//! - `router`: Declarative `Router` & nested `RouteGroup` (`.group()`), `:id` & `{id}` params,
+//!   capturing closure handlers, automatic `404` and `405` + `Allow`
+//! - `server`: Concurrent per-connection coroutine `WebServer` with `std.signal` graceful shutdown
+
+package web
+
+import context.{Response}
+import middleware.{AccessLog, Recovery, RequestId}
+import router.{Router}
+import server.{WebServer}
+
+/// Creates an empty `Router`.
+@io
+pub fn new_router() -> Router {
+    return Router.new()
+}
+
+/// Creates a `Router` pre-configured with `Recovery`, `RequestId`, and `AccessLog`.
+@io
+pub fn default_router() -> Router {
+    let app = Router.new()
+    let _ = app.use_middleware(Recovery.new())
+    let _ = app.use_middleware(RequestId.new())
+    let _ = app.use_middleware(AccessLog.new())
+    return app
+}
+
+/// Creates a `WebServer` wrapping the given `Router`.
+pub fn new_server(app: Router) -> WebServer {
+    return WebServer.new(app)
+}
+
+/// Returns a minimal `200 OK` JSON health response (`{"status":"ok"}`).
+pub fn health_ok() -> Response {
+    return Response.ok_json("{\"status\":\"ok\"}")
+}

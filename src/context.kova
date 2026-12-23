@@ -1,0 +1,790 @@
+//! Request context (`Ctx`), typed extractors, `Response` builders, and `WebError`.
+//!
+//! Designed to stay ultra-compact (~200 bytes) on the stack so deep middleware pipelines
+//! run comfortably inside lightweight Kova coroutines with zero per-request heap leaks.
+
+package web
+
+import std.bytes.{Bytes}
+import std.json.{JsonBuilder, JsonDecodeErr}
+import std.fmt.{fmt_i64}
+import std.http.types.{HttpMethod, HttpRequest, HttpResponse}
+import std.http.server.{header_value, parse_cookie}
+import std.task.{monotonic_now_ns}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_bool, parse_i64, starts_with, trim}
+import std.validate.{Validate, ValidationErrors}
+
+const JSON_CONTENT_TYPE: String = "application/json; charset=utf-8"
+const TEXT_CONTENT_TYPE: String = "text/plain; charset=utf-8"
+
+/// Standard HTTP application error serialized as a uniform JSON error envelope:
+/// `{"error":{"code":"...","message":"..."}}`
+pub enum WebError {
+    BadRequest(String),
+    Unauthorized(String),
+    Forbidden(String),
+    NotFound(String),
+    MethodNotAllowed(String),
+    Conflict(String),
+    PayloadTooLarge(String),
+    UnprocessableEntity(String),
+    ValidationFailed(String),
+    TooManyRequests(String),
+    Internal(String),
+    ServiceUnavailable(String),
+    GatewayTimeout(String),
+    Custom(u16, String, String),
+}
+
+impl WebError {
+    pub fn status_code(self) -> u16 {
+        return match self {
+            WebError.BadRequest(_) => 400,
+            WebError.Unauthorized(_) => 401,
+            WebError.Forbidden(_) => 403,
+            WebError.NotFound(_) => 404,
+            WebError.MethodNotAllowed(_) => 405,
+            WebError.Conflict(_) => 409,
+            WebError.PayloadTooLarge(_) => 413,
+            WebError.UnprocessableEntity(_) => 422,
+            WebError.ValidationFailed(_) => 422,
+            WebError.TooManyRequests(_) => 429,
+            WebError.Internal(_) => 500,
+            WebError.ServiceUnavailable(_) => 503,
+            WebError.GatewayTimeout(_) => 504,
+            WebError.Custom(status, _, _) => status,
+        }
+    }
+
+    pub fn code(self) -> String {
+        return match self {
+            WebError.BadRequest(_) => "bad_request",
+            WebError.Unauthorized(_) => "unauthorized",
+            WebError.Forbidden(_) => "forbidden",
+            WebError.NotFound(_) => "not_found",
+            WebError.MethodNotAllowed(_) => "method_not_allowed",
+            WebError.Conflict(_) => "conflict",
+            WebError.PayloadTooLarge(_) => "payload_too_large",
+            WebError.UnprocessableEntity(_) => "unprocessable_entity",
+            WebError.ValidationFailed(_) => "validation_failed",
+            WebError.TooManyRequests(_) => "too_many_requests",
+            WebError.Internal(_) => "internal_error",
+            WebError.ServiceUnavailable(_) => "service_unavailable",
+            WebError.GatewayTimeout(_) => "gateway_timeout",
+            WebError.Custom(_, code, _) => code,
+        }
+    }
+
+    pub fn message(self) -> String {
+        return match self {
+            WebError.BadRequest(msg) => msg,
+            WebError.Unauthorized(msg) => msg,
+            WebError.Forbidden(msg) => msg,
+            WebError.NotFound(msg) => msg,
+            WebError.MethodNotAllowed(msg) => msg,
+            WebError.Conflict(msg) => msg,
+            WebError.PayloadTooLarge(msg) => msg,
+            WebError.UnprocessableEntity(msg) => msg,
+            WebError.ValidationFailed(_) => "request validation failed",
+            WebError.TooManyRequests(msg) => msg,
+            WebError.Internal(msg) => msg,
+            WebError.ServiceUnavailable(msg) => msg,
+            WebError.GatewayTimeout(msg) => msg,
+            WebError.Custom(_, _, msg) => msg,
+        }
+    }
+
+    /// Converts `std.validate.ValidationErrors` into a structured HTTP 422
+    /// `WebError.ValidationFailed` carrying field-level `field`, `code`, and `message`.
+    pub fn from_validation_errors(move errs: ValidationErrors) -> WebError {
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_array()
+        let count = errs.len()
+        let mut i: i64 = 0
+        while i < count {
+            let item = errs.get(i)
+            b.begin_object()
+            b.field_str("field", item.path)
+            b.field_str("code", item.code)
+            b.field_str("message", item.message)
+            b.end_object()
+            i += 1
+        }
+        b.end_array()
+        return WebError.ValidationFailed(b.finish())
+    }
+
+    /// Maps a `std.json.JsonDecodeErr` into an HTTP `400 Bad Request` `WebError`.
+    pub fn from_json_decode_err(err: JsonDecodeErr) -> WebError {
+        return match err {
+            JsonDecodeErr.UnexpectedEof => WebError.BadRequest("malformed JSON: unexpected EOF"),
+            JsonDecodeErr.InvalidSyntax => WebError.BadRequest("malformed JSON syntax"),
+            JsonDecodeErr.InvalidEscape => WebError.BadRequest("malformed JSON string escape"),
+            JsonDecodeErr.InvalidNumber => WebError.BadRequest("malformed JSON number"),
+            JsonDecodeErr.TypeMismatch => WebError.BadRequest("JSON field type mismatch"),
+            JsonDecodeErr.MissingField => WebError.BadRequest("missing required JSON field"),
+            JsonDecodeErr.TrailingGarbage => WebError.BadRequest("malformed JSON trailing data"),
+            JsonDecodeErr.MaxDepthExceeded => WebError.BadRequest("malformed JSON nesting too deep"),
+        }
+    }
+
+    /// Formats the error as `{"error":{"code":"...","message":"..."}}`.
+    /// For `WebError.ValidationFailed`, includes `"errors":[{"field":"...","code":"...","message":"..."}]`.
+    pub fn to_json(self) -> String {
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_object()
+        b.begin_field_object("error")
+        b.field_str("code", self.code())
+        b.field_str("message", self.message())
+        match self {
+            WebError.ValidationFailed(errors_json) => {
+                b.field_raw("errors", if errors_json == "" { "[]" } else { errors_json })
+            },
+            _ => {},
+        }
+        b.end_object()
+        b.end_object()
+        return b.finish()
+    }
+}
+
+/// Derivable trait bridging `@derive(Json)`'s inherent `from_json_typed` into
+/// generic `Ctx` JSON extractors (`ctx.json[T]()`, `ctx.json_valid[T]()`).
+///
+/// Annotate request DTOs with `@derive(Json, JsonBody, Validate)` to write:
+/// `let input = ctx.json_valid[CreateUser]()?`
+pub trait JsonBody {
+    fn from_json_body(raw: String) -> Result[Self, JsonDecodeErr] {
+        return Self.from_json_typed(raw)
+    }
+}
+
+/// High-level HTTP response value returned by handlers and transformed by middlewares.
+pub struct Response {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: String,
+    pub body: String,
+}
+
+fn web_is_valid_header_name(name: String) -> bool {
+    let size = byte_len(name)
+    if size == 0 { return false }
+    let mut i = 0
+    while i < size {
+        let ch = byte_at(name, i)
+        if ch <= 32 || ch >= 127 || ch == 58 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn web_is_valid_header_value(value: String) -> bool {
+    let size = byte_len(value)
+    let mut i = 0
+    while i < size {
+        let ch = byte_at(value, i)
+        if (ch < 32 && ch != 9) || ch == 127 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn web_same_ci(left: String, right: String) -> bool {
+    let size = byte_len(left)
+    if size != byte_len(right) { return false }
+    let mut i = 0
+    while i < size {
+        let a = byte_at(left, i)
+        let b = byte_at(right, i)
+        let fa = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let fb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if fa != fb { return false }
+        i += 1
+    }
+    return true
+}
+
+fn web_is_managed_header(name: String) -> bool {
+    return web_same_ci(name, "content-type") || web_same_ci(name, "content-length") ||
+        web_same_ci(name, "transfer-encoding") || web_same_ci(name, "connection")
+}
+
+impl Response {
+    pub fn ok_json(body: String) -> Response {
+        return Response.json(200, body)
+    }
+
+    pub fn created_json(body: String) -> Response {
+        return Response.json(201, body)
+    }
+
+    pub fn json(status: u16, body: String) -> Response {
+        return Response {
+            status: status,
+            content_type: JSON_CONTENT_TYPE,
+            headers: "",
+            body: body,
+        }
+    }
+
+    pub fn text(status: u16, text: String) -> Response {
+        return Response {
+            status: status,
+            content_type: TEXT_CONTENT_TYPE,
+            headers: "",
+            body: text,
+        }
+    }
+
+    pub fn ok_text(text: String) -> Response {
+        return Response.text(200, text)
+    }
+
+    pub fn no_content() -> Response {
+        return Response {
+            status: 204,
+            content_type: "",
+            headers: "",
+            body: "",
+        }
+    }
+
+    pub fn redirect(status: u16, location: String) -> Response {
+        let resp = Response {
+            status: status,
+            content_type: "",
+            headers: "",
+            body: "",
+        }
+        return resp.with_header("Location", location)
+    }
+
+    pub fn error(err: WebError) -> Response {
+        return Response.json(err.status_code(), err.to_json())
+    }
+
+    /// Appends a custom response header. Rejects CRLF injection and wire-managed headers.
+    pub fn with_header(self, name: String, value: String) -> Response {
+        if !web_is_valid_header_name(name) || !web_is_valid_header_value(value) || web_is_managed_header(name) {
+            return self
+        }
+        return Response {
+            status: self.status,
+            content_type: self.content_type,
+            headers: self.headers + name + ": " + value + "\r\n",
+            body: self.body,
+        }
+    }
+
+    /// Appends a header only if no header with the same name (case-insensitive) exists yet.
+    pub fn with_header_if_absent(self, name: String, value: String) -> Response {
+        if self.header(name).is_some() {
+            return self
+        }
+        return self.with_header(name, value)
+    }
+
+    /// Case-insensitive lookup of a custom response header.
+    pub fn header(self, name: String) -> Option[String] {
+        if web_same_ci(name, "content-type") && self.content_type != "" {
+            return Some(self.content_type)
+        }
+        let size = byte_len(self.headers)
+        let mut pos = 0
+        while pos < size {
+            let end = find_byte_offset(self.headers, "\r\n", pos) ?? size
+            let Some(colon) = find_byte_offset(self.headers, ":", pos) else { return None }
+            if colon < end && web_same_ci(byte_slice(self.headers, pos, colon), name) {
+                return Some(trim(byte_slice(self.headers, colon + 1, end)))
+            }
+            pos = end + 2
+        }
+        return None
+    }
+
+    /// Converts this `Response` into a `std.http.HttpResponse` ready for wire transmission.
+    /// Caller owns and must drop `result.body` after sending.
+    pub fn into_http_response(self) -> HttpResponse {
+        let code = if self.status >= 100 && self.status <= 599 { self.status } else { 500 }
+        let is_empty_status = code == 204 || code == 304 || (code >= 100 && code < 200)
+        let body_bytes = if is_empty_status {
+            Bytes.new()
+        } else {
+            Bytes.from_str(self.body) catch { Bytes.new() }
+        }
+        return HttpResponse {
+            status: builtin.to[i64](code),
+            content_type: if is_empty_status { "" } else { self.content_type },
+            headers: self.headers,
+            body: move body_bytes,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact KV encoding (16 bytes on stack, zero leaks, unlimited keys)
+// ---------------------------------------------------------------------------
+
+fn kv_encoded_get(encoded: String, key: String) -> Option[String] {
+    let size = byte_len(encoded)
+    let mut pos = 0
+    let mut found: Option[String] = None
+    while pos < size {
+        let Some(c1) = find_byte_offset(encoded, ":", pos) else { break }
+        let Some(klen) = parse_i64(byte_slice(encoded, pos, c1)) else { break }
+        let k_start = c1 + 1
+        let k_end = k_start + klen
+        if k_end > size { break }
+        let Some(c2) = find_byte_offset(encoded, ":", k_end) else { break }
+        let Some(vlen) = parse_i64(byte_slice(encoded, k_end, c2)) else { break }
+        let v_start = c2 + 1
+        let v_end = v_start + vlen
+        if v_end > size { break }
+        if byte_slice(encoded, k_start, k_end) == key {
+            found = Some(byte_slice(encoded, v_start, v_end))
+        }
+        pos = v_end
+    }
+    return found
+}
+
+fn kv_encoded_append(encoded: String, key: String, value: String) -> String {
+    return encoded + fmt_i64(byte_len(key)) + ":" + key + fmt_i64(byte_len(value)) + ":" + value
+}
+
+/// Compact extracted route parameters supporting `:param`, `{param}`, `*wildcard`,
+/// and explicit `.push(k, v)` overrides (48 bytes total on stack).
+pub struct RouteParams {
+    pattern: String,
+    path: String,
+    extra: String,
+}
+
+fn ctx_seg_end(text: String, start: i64, size: i64) -> i64 {
+    return find_byte_offset(text, "/", start) ?? size
+}
+
+impl RouteParams {
+    pub fn empty() -> RouteParams {
+        return RouteParams { pattern: "", path: "", extra: "" }
+    }
+
+    pub fn from_match(pattern: String, path: String) -> RouteParams {
+        return RouteParams { pattern: pattern, path: path, extra: "" }
+    }
+
+    pub fn push(self, key: String, value: String) -> RouteParams {
+        return RouteParams {
+            pattern: self.pattern,
+            path: self.path,
+            extra: kv_encoded_append(self.extra, key, value),
+        }
+    }
+
+    pub fn get(self, name: String) -> Option[String] {
+        if let Some(val) = kv_encoded_get(self.extra, name) {
+            return Some(val)
+        }
+        if self.pattern == "" || self.pattern == "*" || name == "" || !starts_with(self.pattern, "/") || !starts_with(self.path, "/") {
+            return None
+        }
+        let pat_len = byte_len(self.pattern)
+        let path_len = byte_len(self.path)
+        let mut p = 1
+        let mut a = 1
+        while p < pat_len && a <= path_len {
+            let p_end = ctx_seg_end(self.pattern, p, pat_len)
+            let a_end = ctx_seg_end(self.path, a, path_len)
+            let seg_len = p_end - p
+            let first = if seg_len > 0 { byte_at(self.pattern, p) } else { 0 }
+            if first == 42 && seg_len > 1 {
+                if byte_slice(self.pattern, p + 1, p_end) == name {
+                    return Some(byte_slice(self.path, a, path_len))
+                }
+                return None
+            }
+            if first == 58 && seg_len > 1 {
+                if byte_slice(self.pattern, p + 1, p_end) == name {
+                    return Some(byte_slice(self.path, a, a_end))
+                }
+            } else if first == 123 && seg_len >= 3 && byte_at(self.pattern, p_end - 1) == 125 {
+                if byte_slice(self.pattern, p + 1, p_end - 1) == name {
+                    return Some(byte_slice(self.path, a, a_end))
+                }
+            }
+            if p_end == pat_len || a_end == path_len { break }
+            p = p_end + 1
+            a = a_end + 1
+        }
+        return None
+    }
+}
+
+/// Compact URL query map with on-demand percent-decoding and `+` -> space conversion (16 bytes).
+pub struct QueryMap {
+    raw: String,
+}
+
+fn hex_nibble(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn decode_query_component(text: String) -> Option[String] {
+    if !contains(text, "%") && !contains(text, "+") {
+        return Some(text)
+    }
+    let size = byte_len(text)
+    let mut out = Bytes.try_with_capacity(size) catch { return None }
+    defer out.drop()
+    let mut pos = 0
+    while pos < size {
+        let mut ch = byte_at(text, pos)
+        if ch == 37 {
+            if pos + 2 >= size { return None }
+            let hi = hex_nibble(byte_at(text, pos + 1))
+            let lo = hex_nibble(byte_at(text, pos + 2))
+            if hi < 0 || lo < 0 { return None }
+            ch = hi * 16 + lo
+            pos += 2
+        } else if ch == 43 {
+            ch = 32
+        }
+        if ch == 0 { return None }
+        out.push_byte(builtin.truncate[u8](ch)) catch { return None }
+        pos += 1
+    }
+    let decoded = out.to_str() catch { return None }
+    return Some(decoded)
+}
+
+fn find_equals(text: String, start: i64, end: i64) -> i64 {
+    let mut pos = start
+    while pos < end && byte_at(text, pos) != 61 {
+        pos += 1
+    }
+    return pos
+}
+
+impl QueryMap {
+    pub fn parse(raw_query: String) -> QueryMap {
+        return QueryMap { raw: raw_query }
+    }
+
+    pub fn get(self, key: String) -> Option[String] {
+        let size = byte_len(self.raw)
+        let mut pos = 0
+        while pos < size {
+            let end = find_byte_offset(self.raw, "&", pos) ?? size
+            let eq = find_equals(self.raw, pos, end)
+            if let Some(decoded_key) = decode_query_component(byte_slice(self.raw, pos, eq)) {
+                if decoded_key == key {
+                    if eq < end {
+                        return decode_query_component(byte_slice(self.raw, eq + 1, end))
+                    }
+                    return Some("")
+                }
+            }
+            pos = end + 1
+        }
+        return None
+    }
+}
+
+/// Compact per-request key-value state bag (16 bytes on stack).
+pub struct StateBag {
+    encoded: String,
+}
+
+impl StateBag {
+    pub fn empty() -> StateBag {
+        return StateBag { encoded: "" }
+    }
+
+    pub fn set(self, key: String, value: String) -> StateBag {
+        return StateBag { encoded: kv_encoded_append(self.encoded, key, value) }
+    }
+
+    pub fn get(self, key: String) -> Option[String] {
+        return kv_encoded_get(self.encoded, key)
+    }
+}
+
+/// Per-request execution context wrapping request metadata, body, extracted `RouteParams`,
+/// parsed `QueryMap`, request ID, deadline, and per-request typed/string state.
+pub struct Ctx {
+    pub raw_method: String,
+    pub raw_path: String,
+    pub raw_query_str: String,
+    pub raw_headers: String,
+    raw_body_len: i64,
+    body_utf8: String,
+    body_is_utf8: bool,
+    pub params: RouteParams,
+    pub queries: QueryMap,
+    pub request_id: String,
+    pub started_ns: i64,
+    pub deadline_ns: i64,
+    state_bag: StateBag,
+}
+
+impl Ctx {
+    /// Creates a new `Ctx` from an owned `HttpRequest`, releasing the raw `Bytes` buffer cleanly.
+    @io
+    pub fn from_request(move request: HttpRequest, params: RouteParams) -> Ctx {
+        defer request.body.drop()
+        let method = request.method
+        let path = request.path
+        let query = request.query
+        let headers = request.headers
+        let blen = request.body.len()
+        let (body_str, is_utf8) = match request.body_text() {
+            Ok(text) => (text, true),
+            Err(_) => ("", false),
+        }
+        return Ctx {
+            raw_method: method,
+            raw_path: path,
+            raw_query_str: query,
+            raw_headers: headers,
+            raw_body_len: blen,
+            body_utf8: body_str,
+            body_is_utf8: is_utf8,
+            params: params,
+            queries: QueryMap.parse(query),
+            request_id: "",
+            started_ns: monotonic_now_ns(),
+            deadline_ns: 0,
+            state_bag: StateBag.empty(),
+        }
+    }
+
+    /// Creates a synthetic `Ctx` for unit tests and in-process dispatch.
+    @io
+    pub fn test_request(method: String, path: String, query: String, headers: String, body: String) -> Ctx {
+        return Ctx {
+            raw_method: method,
+            raw_path: path,
+            raw_query_str: query,
+            raw_headers: headers,
+            raw_body_len: byte_len(body),
+            body_utf8: body,
+            body_is_utf8: true,
+            params: RouteParams.empty(),
+            queries: QueryMap.parse(query),
+            request_id: "",
+            started_ns: monotonic_now_ns(),
+            deadline_ns: 0,
+            state_bag: StateBag.empty(),
+        }
+    }
+
+    pub fn method(self) -> String {
+        return self.raw_method
+    }
+
+    pub fn method_kind(self) -> Option[HttpMethod] {
+        return HttpMethod.parse(self.raw_method)
+    }
+
+    pub fn path(self) -> String {
+        return self.raw_path
+    }
+
+    pub fn raw_query(self) -> String {
+        return self.raw_query_str
+    }
+
+    /// Extracts a path parameter by name (supports both `:name` and `{name}` routes).
+    pub fn param(self, name: String) -> Option[String] {
+        return self.params.get(name)
+    }
+
+    /// Extracts a required path parameter parsed as `i64`.
+    pub fn param_i64(self, name: String) -> Result[i64, WebError] {
+        let Some(raw) = self.params.get(name) else {
+            return Err(WebError.BadRequest("missing path parameter: " + name))
+        }
+        let Some(val) = parse_i64(raw) else {
+            return Err(WebError.BadRequest("invalid integer path parameter '" + name + "': " + raw))
+        }
+        return Ok(val)
+    }
+
+    /// Extracts an optional URL-decoded query parameter.
+    pub fn query(self, name: String) -> Option[String] {
+        return self.queries.get(name)
+    }
+
+    /// Extracts a query parameter with a fallback default value.
+    pub fn query_or(self, name: String, default_value: String) -> String {
+        return self.queries.get(name) ?? default_value
+    }
+
+    /// Extracts an optional `i64` query parameter. Returns `Ok(None)` if absent,
+    /// `Err(WebError.BadRequest)` if present but not a valid integer.
+    pub fn query_i64(self, name: String) -> Result[Option[i64], WebError] {
+        let Some(raw) = self.queries.get(name) else {
+            return Ok(None)
+        }
+        let Some(val) = parse_i64(raw) else {
+            return Err(WebError.BadRequest("invalid integer query parameter '" + name + "': " + raw))
+        }
+        return Ok(Some(val))
+    }
+
+    /// Extracts an optional `bool` query parameter (`true`/`false`/`1`/`0`).
+    pub fn query_bool(self, name: String) -> Result[Option[bool], WebError] {
+        let Some(raw) = self.queries.get(name) else {
+            return Ok(None)
+        }
+        if raw == "1" { return Ok(Some(true)) }
+        if raw == "0" { return Ok(Some(false)) }
+        let Some(val) = parse_bool(raw) else {
+            return Err(WebError.BadRequest("invalid boolean query parameter '" + name + "': " + raw))
+        }
+        return Ok(Some(val))
+    }
+
+    /// Case-insensitive request header lookup.
+    pub fn header(self, name: String) -> Option[String] {
+        return header_value(self.raw_headers, name)
+    }
+
+    /// Case-sensitive cookie lookup from `Cookie` request headers.
+    pub fn cookie(self, name: String) -> Option[String] {
+        return parse_cookie(self.raw_headers, name)
+    }
+
+    /// Raw request body length in bytes.
+    pub fn body_len(self) -> i64 {
+        return self.raw_body_len
+    }
+
+    /// Extracts UTF-8 request body enforcing `max_bytes`.
+    /// Returns `WebError.PayloadTooLarge` if exceeded or `WebError.BadRequest` on invalid UTF-8.
+    pub fn body_text(self, max_bytes: i64) -> Result[String, WebError] {
+        if max_bytes >= 0 && self.raw_body_len > max_bytes {
+            return Err(WebError.PayloadTooLarge(
+                "request body exceeds limit of " + fmt_i64(max_bytes) + " bytes"
+            ))
+        }
+        if !self.body_is_utf8 {
+            return Err(WebError.BadRequest("request body must be valid UTF-8"))
+        }
+        return Ok(self.body_utf8)
+    }
+
+    /// Extracts UTF-8 request body without an additional cap.
+    pub fn body_text_raw(self) -> Result[String, WebError] {
+        return self.body_text(-1)
+    }
+
+    /// Parses the JSON request body into `T` via `JsonBody`.
+    /// Returns HTTP `400 Bad Request` on invalid UTF-8 or malformed JSON.
+    pub fn json[T: JsonBody](self) -> Result[T, WebError] {
+        return self.json_max[T](-1)
+    }
+
+    /// Parses the JSON request body into `T` enforcing `max_bytes`.
+    /// Returns HTTP `413 Payload Too Large` if exceeded, or `400 Bad Request` on malformed JSON.
+    pub fn json_max[T: JsonBody](self, max_bytes: i64) -> Result[T, WebError] {
+        let body = self.body_text(max_bytes)?
+        let val = T.from_json_body(body) catch err {
+            return Err(WebError.from_json_decode_err(err))
+        }
+        return Ok(move val)
+    }
+
+    /// Parses the JSON request body into `T` and validates it via `std.validate.Validate`.
+    /// - Malformed JSON / invalid UTF-8 -> HTTP `400 Bad Request`
+    /// - Failing `@validate(...)` rules -> HTTP `422 Unprocessable Entity` with structured
+    ///   field-level `field`, `code`, and `message` entries.
+    pub fn json_valid[T: JsonBody + Validate](self) -> Result[T, WebError] {
+        return self.json_valid_max[T](-1)
+    }
+
+    /// Bounded variant of `json_valid[T]()` enforcing `max_bytes`.
+    pub fn json_valid_max[T: JsonBody + Validate](self, max_bytes: i64) -> Result[T, WebError] {
+        let val = self.json_max[T](max_bytes)?
+        return match val.validate() {
+            Ok(_) => Ok(move val),
+            Err(move errs) => Err(WebError.from_validation_errors(move errs)),
+        }
+    }
+
+    /// Parses the JSON request body using an explicit decoder function and validates it via `Validate`.
+    /// Useful when `T` derives `Json` and `Validate` without deriving `JsonBody`.
+    @effects_of(decoder)
+    pub fn json_valid_with[T: Validate](self, decoder: fn(String) -> Result[T, JsonDecodeErr]) -> Result[T, WebError] {
+        let body = self.body_text_raw()?
+        let val = decoder(body) catch err {
+            return Err(WebError.from_json_decode_err(err))
+        }
+        return match val.validate() {
+            Ok(_) => Ok(move val),
+            Err(move errs) => Err(WebError.from_validation_errors(move errs)),
+        }
+    }
+
+    pub fn with_params(self, params: RouteParams) -> Ctx {
+        let mut next = self
+        next.params = params
+        return next
+    }
+
+    pub fn with_request_id(self, id: String) -> Ctx {
+        let mut next = self
+        next.request_id = id
+        return next
+    }
+
+    pub fn with_deadline_ns(self, deadline_ns: i64) -> Ctx {
+        let mut next = self
+        if next.deadline_ns == 0 || (deadline_ns > 0 && deadline_ns < next.deadline_ns) {
+            next.deadline_ns = deadline_ns
+        }
+        return next
+    }
+
+    /// Returns true if a request timeout deadline was configured and has elapsed.
+    @io
+    pub fn is_timed_out(self) -> bool {
+        return self.deadline_ns > 0 && monotonic_now_ns() >= self.deadline_ns
+    }
+
+    /// Elapsed monotonic time since request creation, in microseconds.
+    @io
+    pub fn elapsed_us(self) -> i64 {
+        let delta = monotonic_now_ns() - self.started_ns
+        return if delta > 0 { delta / 1000 } else { 0 }
+    }
+
+    /// Stores a string value in per-request state (immutable builder style).
+    pub fn with_state(self, key: String, value: String) -> Ctx {
+        let mut next = self
+        next.state_bag = next.state_bag.set(key, value)
+        return next
+    }
+
+    /// Retrieves a string value from per-request state.
+    pub fn state(self, key: String) -> Option[String] {
+        return self.state_bag.get(key)
+    }
+
+    /// Stores a typed `i64` value in per-request state.
+    pub fn with_state_i64(self, key: String, value: i64) -> Ctx {
+        return self.with_state(key, fmt_i64(value))
+    }
+
+    /// Retrieves a typed `i64` value from per-request state.
+    pub fn state_i64(self, key: String) -> Option[i64] {
+        let Some(raw) = self.state_bag.get(key) else { return None }
+        return parse_i64(raw)
+    }
+}

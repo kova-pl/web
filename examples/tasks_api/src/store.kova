@@ -1,0 +1,349 @@
+//! Thread-safe in-memory Task repository protected by a cooperative `std.sync.Semaphore`
+//! for concurrent coroutine access in `examples/tasks_api`.
+
+package tasks_api
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.sync.{Semaphore}
+import std.text.{byte_len, trim}
+import std.time.{unix_now_secs}
+import web.{WebError}
+
+extern "C" fn calloc(count: i64, size: i64) -> i64
+extern "C" fn free(p: i64) -> void
+
+pub const DEFAULT_PRIORITY: i64 = 3
+pub const DEFAULT_LIMIT: i64 = 50
+pub const MAX_LIMIT: i64 = 200
+
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub priority: i64,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct TaskStats {
+    pub total: i64,
+    pub todo: i64,
+    pub doing: i64,
+    pub done: i64,
+}
+
+struct StoreData {
+    tasks: Vec[Task],
+}
+
+fn store_ptr(addr: i64) -> *mut StoreData {
+    return unsafe { ptr.from_addr[*mut StoreData](builtin.lossy_to[usize](addr)) }
+}
+
+/// Copyable handle to a semaphore-protected concurrent `TaskStore`.
+pub struct TaskStore {
+    gate: Semaphore,
+    next_id_addr: i64,
+    base: i64,
+    addr: i64,
+}
+
+pub fn is_valid_status(status: String) -> bool {
+    return status == "todo" || status == "doing" || status == "done"
+}
+
+fn validate_priority(priority: i64) -> Result[i64, WebError] {
+    if priority < 1 || priority > 5 {
+        return Err(WebError.UnprocessableEntity("priority must be between 1 and 5"))
+    }
+    return Ok(priority)
+}
+
+fn validate_title(raw: String) -> Result[String, WebError] {
+    let cleaned = trim(raw)
+    let n = byte_len(cleaned)
+    if n == 0 || n > 200 {
+        return Err(WebError.UnprocessableEntity("title must be 1..200 non-whitespace bytes"))
+    }
+    return Ok(cleaned)
+}
+
+fn write_task_json(mut b: JsonBuilder, task: Task) -> void {
+    b.begin_object()
+    b.field_i64("id", task.id)
+    b.field_str("title", task.title)
+    b.field_str("description", task.description)
+    b.field_str("status", task.status)
+    b.field_i64("priority", task.priority)
+    b.field_i64("version", task.version)
+    b.field_i64("created_at", task.created_at)
+    b.field_i64("updated_at", task.updated_at)
+    b.end_object()
+}
+
+pub fn encode_task(task: Task) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    write_task_json(mut b, task)
+    return b.finish()
+}
+
+pub fn encode_stats(stats: TaskStats) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_i64("total", stats.total)
+    b.field_i64("todo", stats.todo)
+    b.field_i64("doing", stats.doing)
+    b.field_i64("done", stats.done)
+    b.end_object()
+    return b.finish()
+}
+
+impl TaskStore {
+    @io
+    pub fn new() -> TaskStore {
+        let align = alignof[StoreData]()
+        let base = unsafe { calloc(1, sizeof[StoreData]() + align) }
+        assert_msg(base != 0, "tasks_api.TaskStore: out of memory")
+        let addr = (base + align - 1) & -align
+        let p = store_ptr(addr)
+        unsafe {
+            *p = StoreData {
+                tasks: Vec[Task].new(),
+            }
+        }
+        let id_cell = unsafe { calloc(1, 8) }
+        assert_msg(id_cell != 0, "tasks_api.TaskStore: out of memory")
+        unsafe { ptr_store[i64](id_cell, 0, 1) }
+        return TaskStore {
+            gate: Semaphore.new(1),
+            next_id_addr: id_cell,
+            base: base,
+            addr: addr,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        self.gate.acquire()
+        let p = store_ptr(self.addr)
+        unsafe {
+            (*p).tasks.drop()
+            free(self.base)
+            free(self.next_id_addr)
+        }
+        self.gate.release()
+        self.gate.destroy()
+    }
+
+    @io
+    pub fn create(self, raw_title: String, description: String, status: String, priority: i64) -> Result[Task, WebError] {
+        let title = validate_title(raw_title)?
+        if !is_valid_status(status) {
+            return Err(WebError.UnprocessableEntity("status must be todo, doing, or done"))
+        }
+        let prio = validate_priority(priority)?
+        let now = unix_now_secs()
+
+        self.gate.acquire()
+        defer self.gate.release()
+        let p = store_ptr(self.addr)
+        let id = unsafe { ptr_load[i64](self.next_id_addr, 0) }
+        unsafe { ptr_store[i64](self.next_id_addr, 0, id + 1) }
+        let task = Task {
+            id: id,
+            title: title,
+            description: description,
+            status: status,
+            priority: prio,
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        }
+        unsafe { (*p).tasks.push(task) }
+        return Ok(Task {
+            id: id,
+            title: title,
+            description: description,
+            status: status,
+            priority: prio,
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    @io
+    pub fn get(self, id: i64) -> Result[Task, WebError] {
+        self.gate.acquire()
+        defer self.gate.release()
+        let p = store_ptr(self.addr)
+        let n = unsafe { (*p).tasks.len() }
+        let mut i = 0
+        while i < n {
+            let item = unsafe { (*p).tasks[i] }
+            if item.id == id {
+                return Ok(item)
+            }
+            i += 1
+        }
+        return Err(WebError.NotFound("task not found"))
+    }
+
+    @io
+    pub fn list_json(self, status_filter: Option[String], limit: i64, offset: i64) -> Result[String, WebError] {
+        if let Some(st) = status_filter {
+            if !is_valid_status(st) {
+                return Err(WebError.BadRequest("invalid status filter; expected todo, doing, or done"))
+            }
+        }
+        if limit < 1 || limit > MAX_LIMIT {
+            return Err(WebError.BadRequest("limit must be between 1 and 200"))
+        }
+        if offset < 0 {
+            return Err(WebError.BadRequest("offset must be >= 0"))
+        }
+
+        self.gate.acquire()
+        defer self.gate.release()
+        let p = store_ptr(self.addr)
+        let n = unsafe { (*p).tasks.len() }
+
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_object()
+        b.begin_field_array("items")
+        let mut matched_total: i64 = 0
+        let mut emitted: i64 = 0
+        let mut i = 0
+        while i < n {
+            let item = unsafe { (*p).tasks[i] }
+            let matches = match status_filter {
+                Some(st) => item.status == st,
+                None => true,
+            }
+            if matches {
+                if matched_total >= offset && emitted < limit {
+                    write_task_json(mut b, item)
+                    emitted += 1
+                }
+                matched_total += 1
+            }
+            i += 1
+        }
+        b.end_array()
+        b.field_i64("total", matched_total)
+        b.field_i64("limit", limit)
+        b.field_i64("offset", offset)
+        b.end_object()
+        return Ok(b.finish())
+    }
+
+    @io
+    pub fn update(self, id: i64, expected_version: i64, title_opt: Option[String],
+        desc_opt: Option[String], status_opt: Option[String], prio_opt: Option[i64]) -> Result[Task, WebError] {
+        let cleaned_title: Option[String] = match title_opt {
+            Some(raw_t) => Some(validate_title(raw_t)?),
+            None => None,
+        }
+        if let Some(st) = status_opt {
+            if !is_valid_status(st) {
+                return Err(WebError.UnprocessableEntity("status must be todo, doing, or done"))
+            }
+        }
+        if let Some(prio) = prio_opt {
+            let _ = validate_priority(prio)?
+        }
+
+        let now = unix_now_secs()
+        self.gate.acquire()
+        defer self.gate.release()
+        let p = store_ptr(self.addr)
+        let n = unsafe { (*p).tasks.len() }
+        let mut i = 0
+        while i < n {
+            let cur = unsafe { (*p).tasks[i] }
+            if cur.id == id {
+                if expected_version > 0 && cur.version != expected_version {
+                    return Err(WebError.Conflict("task version conflict"))
+                }
+                let next_title = cleaned_title ?? cur.title
+                let next_desc = desc_opt ?? cur.description
+                let next_status = status_opt ?? cur.status
+                let next_prio = prio_opt ?? cur.priority
+                let next_ver = cur.version + 1
+                let updated = Task {
+                    id: cur.id,
+                    title: next_title,
+                    description: next_desc,
+                    status: next_status,
+                    priority: next_prio,
+                    version: next_ver,
+                    created_at: cur.created_at,
+                    updated_at: now,
+                }
+                unsafe { (*p).tasks.replace(i, updated) } catch _ {
+                    return Err(WebError.Internal("failed to update task"))
+                }
+                return Ok(Task {
+                    id: cur.id,
+                    title: next_title,
+                    description: next_desc,
+                    status: next_status,
+                    priority: next_prio,
+                    version: next_ver,
+                    created_at: cur.created_at,
+                    updated_at: now,
+                })
+            }
+            i += 1
+        }
+        return Err(WebError.NotFound("task not found"))
+    }
+
+    @io
+    pub fn delete(self, id: i64) -> Result[void, WebError] {
+        self.gate.acquire()
+        defer self.gate.release()
+        let p = store_ptr(self.addr)
+        let n = unsafe { (*p).tasks.len() }
+        let mut i = 0
+        while i < n {
+            if unsafe { (*p).tasks[i].id } == id {
+                let _ = unsafe { (*p).tasks.remove(i) }
+                return Ok(void)
+            }
+            i += 1
+        }
+        return Err(WebError.NotFound("task not found"))
+    }
+
+    @io
+    pub fn stats(self) -> TaskStats {
+        self.gate.acquire()
+        defer self.gate.release()
+        let p = store_ptr(self.addr)
+        let n = unsafe { (*p).tasks.len() }
+        let mut todo: i64 = 0
+        let mut doing: i64 = 0
+        let mut done: i64 = 0
+        let mut i = 0
+        while i < n {
+            let st = unsafe { (*p).tasks[i].status }
+            if st == "todo" { todo += 1 }
+            else if st == "doing" { doing += 1 }
+            else if st == "done" { done += 1 }
+            i += 1
+        }
+        return TaskStats {
+            total: n,
+            todo: todo,
+            doing: doing,
+            done: done,
+        }
+    }
+}

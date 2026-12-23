@@ -1,0 +1,459 @@
+//! Unit tests for `kova-pl/web`: Ctx extractors, Response & WebError,
+//! Router (`:id`, `{id}`, `*wild`, groups, 404/405 + Allow, capturing closures),
+//! and all built-in Middlewares.
+
+package web_unit_test
+
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.sync.{Mutex}
+import std.text.{byte_len, contains}
+import std.time.{Duration}
+import std.validate.{validate, Validate, ValidationErrors}
+import web.{
+    AccessLog, AccessLogEntry, BodyLimit, ConcurrencyLimiter, Cors, Ctx, JsonBody, Next,
+    Recovery, RequestId, Response, RouteParams, Router, Timeout, WebError,
+}
+import std.fmt.{fmt_i64}
+
+@test("Ctx extractors handle params, query decoding, headers, cookies, body guard, and state")
+fn test_ctx_extractors_and_state() {
+    let mut ctx = Ctx.test_request(
+        "POST",
+        "/api/v1/tasks/42",
+        "status=in+progress&tag=a%20b&limit=25&active=true",
+        "Host: localhost\r\nAuthorization: Bearer secret-1\r\nCookie: sid=abc123; theme=dark",
+        "{\"title\":\"ship\"}"
+    )
+    ctx = ctx.with_params(RouteParams.empty().push("id", "42").push("slug", "bad-int"))
+    ctx = ctx.with_state("user", "alice").with_state_i64("org_id", 77)
+
+    assert_msg(ctx.method() == "POST", "method")
+    assert_msg(ctx.path() == "/api/v1/tasks/42", "path")
+    assert_msg(ctx.param("id") == Some("42"), "param string")
+    assert_msg(ctx.param("missing") == None, "missing param")
+
+    let id_val = ctx.param_i64("id") catch _ { -1 }
+    assert_eq(id_val, 42)
+    assert_msg(match ctx.param_i64("slug") {
+        Err(WebError.BadRequest(_)) => true,
+        _ => false,
+    }, "invalid param_i64 returns BadRequest")
+
+    assert_msg(ctx.query("status") == Some("in progress"), "plus query decode")
+    assert_msg(ctx.query("tag") == Some("a b"), "percent query decode")
+    assert_msg(ctx.query_or("missing", "fallback") == "fallback", "query_or fallback")
+
+    let limit_opt = ctx.query_i64("limit") catch _ { None }
+    assert_msg(limit_opt == Some(25), "query_i64")
+    let active_opt = ctx.query_bool("active") catch _ { None }
+    assert_msg(active_opt == Some(true), "query_bool")
+
+    assert_msg(ctx.header("authorization") == Some("Bearer secret-1"), "ci header")
+    assert_msg(ctx.header("AUTHORIZATION") == Some("Bearer secret-1"), "upper ci header")
+    assert_msg(ctx.cookie("sid") == Some("abc123"), "cookie sid")
+    assert_msg(ctx.cookie("theme") == Some("dark"), "cookie theme")
+
+    assert_eq(ctx.body_len(), 16)
+    let text = ctx.body_text(64) catch _ { "" }
+    assert_msg(text == "{\"title\":\"ship\"}", "body_text within limit")
+    assert_msg(match ctx.body_text(8) {
+        Err(WebError.PayloadTooLarge(_)) => true,
+        _ => false,
+    }, "body_text exceeding max_bytes returns 413")
+
+    assert_msg(ctx.state("user") == Some("alice"), "state string")
+    assert_msg(ctx.state_i64("org_id") == Some(77), "state i64")
+}
+
+@test("Response builders and WebError JSON envelope format cleanly")
+fn test_response_and_web_error() {
+    let ok = Response.ok_json("{\"ok\":true}").with_header("X-Custom", "v1")
+    assert_eq(builtin.to[i64](ok.status), 200)
+    assert_msg(ok.header("x-custom") == Some("v1"), "custom header lookup")
+    assert_msg(ok.header("content-type") == Some("application/json; charset=utf-8"), "json content type")
+
+    // CRLF injection attempt is ignored safely
+    let safe = ok.with_header("X-Bad", "a\r\nInjected: 1")
+    assert_msg(safe.header("x-bad") == None, "crlf header rejected")
+
+    let created = Response.created_json("{\"id\":1}")
+    assert_eq(builtin.to[i64](created.status), 201)
+
+    let nc = Response.no_content()
+    assert_eq(builtin.to[i64](nc.status), 204)
+    assert_msg(nc.body == "", "no_content empty body")
+
+    let err_resp = Response.error(WebError.NotFound("task 9 not found"))
+    assert_eq(builtin.to[i64](err_resp.status), 404)
+    assert_msg(contains(err_resp.body, "\"code\":\"not_found\""), "error code")
+    assert_msg(contains(err_resp.body, "\"message\":\"task 9 not found\""), "error message")
+}
+
+@test("Router supports :id, {id}, *wild, groups, capturing closures, 404, and 405 + Allow")
+fn test_router_groups_params_and_closures() {
+    let app = Router.new()
+    defer app.destroy()
+
+    let hits = Mutex[i64].new(0)
+    defer hits.destroy()
+
+    let _ = app.get("/healthz", |_ctx: Ctx| -> Response {
+        return Response.ok_json("{\"status\":\"ok\"}")
+    })
+
+    // Capturing closure mutating shared Mutex state
+    let _ = app.post("/counter", |_ctx: Ctx| -> Response {
+        let next = hits.get() + 1
+        let label = fmt_i64(next)
+        hits.set(next)
+        return Response.ok_json("{\"count\":" + label + "}")
+    })
+
+    // Literal vs param precedence + both :id and {id} syntaxes
+    let mut v1 = app.group("/api/v1")
+    v1 = v1.use_middleware(|ctx: Ctx, next: Next| -> Response {
+        let tagged = ctx.with_state("group", "v1")
+        return next.run(tagged).with_header("X-Group", "v1")
+    })
+    let _ = v1.get("/tasks/special", |_ctx: Ctx| -> Response {
+        return Response.ok_text("literal-special")
+    })
+    let _ = v1.get("/tasks/:id", |ctx: Ctx| -> Response {
+        let id = ctx.param("id") ?? ""
+        let grp = ctx.state("group") ?? ""
+        return Response.ok_text("colon:" + id + ":" + grp)
+    })
+    let _ = v1.patch("/tasks/{id}", |ctx: Ctx| -> Response {
+        let id = ctx.param("id") ?? ""
+        return Response.ok_text("brace:" + id)
+    })
+    let _ = v1.get("/files/*rest", |ctx: Ctx| -> Response {
+        let rest = ctx.param("rest") ?? ""
+        return Response.ok_text("wild:" + rest)
+    })
+
+    // Nested sub-group inheriting parent prefix and middleware
+    let mut admin = v1.group("/admin")
+    admin = admin.use_middleware(|ctx: Ctx, next: Next| -> Response {
+        if ctx.header("x-role") != Some("admin") {
+            return Response.error(WebError.Forbidden("admin role required"))
+        }
+        return next.run(ctx)
+    })
+    let _ = admin.get("/users/{uid}/roles/:rid", |ctx: Ctx| -> Response {
+        let uid = ctx.param("uid") ?? ""
+        let rid = ctx.param("rid") ?? ""
+        return Response.ok_text(uid + "/" + rid)
+    })
+
+    // Public route unaffected by v1 group middleware
+    let r_health = app.handle_ctx(Ctx.test_request("GET", "/healthz", "", "", ""))
+    assert_eq(builtin.to[i64](r_health.status), 200)
+    assert_msg(r_health.header("x-group") == None, "public route has no group header")
+
+    // Capturing closure state persists across requests
+    let c1 = app.handle_ctx(Ctx.test_request("POST", "/counter", "", "", ""))
+    let c2 = app.handle_ctx(Ctx.test_request("POST", "/counter", "", "", ""))
+    assert_msg(c1.body == "{\"count\":1}", "first closure hit")
+    assert_msg(c2.body == "{\"count\":2}", "second closure hit")
+
+    // Literal beats :id
+    let r_lit = app.handle_ctx(Ctx.test_request("GET", "/api/v1/tasks/special", "", "", ""))
+    assert_msg(r_lit.body == "literal-special", "literal precedence")
+
+    // :id syntax + group middleware
+    let r_colon = app.handle_ctx(Ctx.test_request("GET", "/api/v1/tasks/99", "", "", ""))
+    assert_msg(r_colon.body == "colon:99:v1", "colon param + group state")
+    assert_msg(r_colon.header("x-group") == Some("v1"), "group header")
+
+    // {id} syntax
+    let r_brace = app.handle_ctx(Ctx.test_request("PATCH", "/api/v1/tasks/123", "", "", ""))
+    assert_msg(r_brace.body == "brace:123", "brace param")
+
+    // *wild syntax
+    let r_wild = app.handle_ctx(Ctx.test_request("GET", "/api/v1/files/a/b/c.txt", "", "", ""))
+    assert_msg(r_wild.body == "wild:a/b/c.txt", "wildcard param")
+
+    // Nested sub-group middleware
+    let r_deny = app.handle_ctx(Ctx.test_request("GET", "/api/v1/admin/users/7/roles/ops", "", "", ""))
+    assert_eq(builtin.to[i64](r_deny.status), 403)
+    let r_allow = app.handle_ctx(Ctx.test_request("GET", "/api/v1/admin/users/7/roles/ops", "", "X-Role: admin", ""))
+    assert_eq(builtin.to[i64](r_allow.status), 200)
+    assert_msg(r_allow.body == "7/ops", "mixed {uid} and :rid")
+    assert_msg(r_allow.header("x-group") == Some("v1"), "inherited parent group middleware")
+
+    // Automatic 404
+    let r_404 = app.handle_ctx(Ctx.test_request("GET", "/nope", "", "", ""))
+    assert_eq(builtin.to[i64](r_404.status), 404)
+    assert_msg(contains(r_404.body, "\"code\":\"not_found\""), "404 json")
+
+    // Automatic 405 + Allow
+    let r_405 = app.handle_ctx(Ctx.test_request("DELETE", "/api/v1/tasks/99", "", "", ""))
+    assert_eq(builtin.to[i64](r_405.status), 405)
+    assert_msg(r_405.header("allow") == Some("GET, PATCH"), "accurate Allow header")
+}
+
+@test("Middleware pipeline covers RequestId, AccessLog, Recovery, BodyLimit, Cors, ConcurrencyLimit, and Timeout")
+fn test_middleware_stack() {
+    let logged = Mutex[i64].new(0)
+    defer logged.destroy()
+
+    let limiter = ConcurrencyLimiter.new(1)
+    defer limiter.destroy()
+
+    let app = Router.new()
+    defer app.destroy()
+
+    let _ = app.use_middleware(Recovery.new())
+    let _ = app.use_middleware(RequestId.new())
+    let _ = app.use_middleware(AccessLog.with_sink(|entry: AccessLogEntry| -> void {
+        if entry.status > 0 && entry.latency_us >= 0 {
+            logged.set(logged.get() + 1)
+        }
+    }))
+    let _ = app.use_middleware(Cors.permissive())
+    let _ = app.use_middleware(BodyLimit.new(16))
+    let _ = app.use_middleware(limiter.middleware())
+    let _ = app.use_middleware(Timeout.new(Duration.from_secs(5)))
+
+    let _ = app.post("/echo", |ctx: Ctx| -> Response {
+        let body = ctx.body_text(16) catch err { return Response.error(err) }
+        return Response.ok_text(ctx.request_id + ":" + body)
+    })
+    let _ = app.get("/broken-status", |_ctx: Ctx| -> Response {
+        return Response { status: 999, content_type: "text/plain", headers: "", body: "bad" }
+    })
+
+    // 1. RequestId generation + CORS headers + AccessLog sink
+    let r1 = app.handle_ctx(Ctx.test_request("POST", "/echo", "", "", "hello"))
+    assert_eq(builtin.to[i64](r1.status), 200)
+    let rid1 = r1.header("x-request-id") ?? ""
+    assert_msg(byte_len(rid1) >= 8, "generated request id")
+    assert_msg(r1.body == rid1 + ":hello", "request id propagated to ctx")
+    assert_msg(r1.header("access-control-allow-origin") == Some("*"), "cors origin header")
+
+    // 2. RequestId propagation when caller sends X-Request-Id
+    let r2 = app.handle_ctx(Ctx.test_request("POST", "/echo", "", "X-Request-Id: trace-abc-99", "ok"))
+    assert_msg(r2.header("x-request-id") == Some("trace-abc-99"), "preserved incoming request id")
+    assert_msg(r2.body == "trace-abc-99:ok", "ctx received incoming request id")
+
+    // 3. CORS OPTIONS preflight handled automatically with 204
+    let r_opt = app.handle_ctx(Ctx.test_request("OPTIONS", "/echo", "", "Origin: https://app.example", ""))
+    assert_eq(builtin.to[i64](r_opt.status), 204)
+    assert_msg(r_opt.header("access-control-allow-origin") == Some("*"), "preflight origin")
+    assert_msg(contains(r_opt.header("access-control-allow-methods") ?? "", "POST"), "preflight methods")
+
+    // 4. BodyLimit returns 413 JSON error
+    let r_big = app.handle_ctx(Ctx.test_request("POST", "/echo", "", "", "0123456789abcdef_overflow"))
+    assert_eq(builtin.to[i64](r_big.status), 413)
+    assert_msg(contains(r_big.body, "\"code\":\"payload_too_large\""), "413 json envelope")
+
+    // 5. Recovery catches invalid status code
+    let r_rec = app.handle_ctx(Ctx.test_request("GET", "/broken-status", "", "", ""))
+    assert_eq(builtin.to[i64](r_rec.status), 500)
+    assert_msg(contains(r_rec.body, "\"code\":\"internal_error\""), "recovery 500 json")
+
+    // 6. AccessLog recorded every request
+    assert_eq(logged.get(), 5)
+    assert_eq(limiter.inflight(), 0)
+
+    // 7. Timeout middleware returns 504 on expired/zero budget
+    let timed_app = Router.new()
+    defer timed_app.destroy()
+    let _ = timed_app.use_middleware(Timeout.new(Duration.zero()))
+    let _ = timed_app.get("/slow", |_ctx: Ctx| -> Response { return Response.ok_text("never") })
+    let r_to = timed_app.handle_ctx(Ctx.test_request("GET", "/slow", "", "", ""))
+    assert_eq(builtin.to[i64](r_to.status), 504)
+    assert_msg(contains(r_to.body, "\"code\":\"gateway_timeout\""), "504 timeout json")
+}
+
+@derive(Json, JsonBody, Validate)
+pub struct ValidTag {
+    @validate(non_empty: true, min_len: 2, max_len: 16, ascii_alnum: true)
+    pub name: String,
+}
+
+@derive(Json, JsonBody, Validate)
+pub struct ValidAddress {
+    @validate(non_empty: true, min_len: 2, max_len: 64)
+    pub city: String,
+    @validate(pattern: "^[0-9]{5}$", msg: "must be 5-digit zip")
+    pub zip: String,
+}
+
+@derive(Json, JsonBody, Validate)
+pub struct CreateUserReq {
+    @validate(min_len: 3, max_len: 20, ascii: true)
+    pub username: String,
+    @validate(email: true)
+    pub email: String,
+    @validate(min: 18, max: 120)
+    pub age: i64,
+    @validate(one_of: "admin|member|viewer")
+    pub role: String,
+    @validate(optional: true, min_len: 2, max_len: 24)
+    pub nickname: Option[String],
+    @validate(nested: true)
+    pub address: ValidAddress,
+    @validate(nested: true, min_len: 1)
+    pub tags: Vec[ValidTag],
+}
+
+@derive(Json, Validate)
+pub struct PlainNoteReq {
+    @validate(min_len: 3, max_len: 64)
+    pub title: String,
+}
+
+@test("ctx.json_valid[T]() handles valid payloads (201), malformed JSON (400), and @validate failures (422)")
+fn test_ctx_json_valid_extractor() {
+    let app = Router.new()
+    defer app.destroy()
+
+    let _ = app.post_try("/users", |ctx: Ctx| -> Result[Response, WebError] {
+        let input = ctx.json_valid[CreateUserReq]()?
+        return Ok(Response.created_json(input.to_json()))
+    })
+
+    let _ = app.post_try("/users-bounded", |ctx: Ctx| -> Result[Response, WebError] {
+        let input = ctx.json_valid_max[CreateUserReq](64)?
+        return Ok(Response.created_json(input.to_json()))
+    })
+
+    let _ = app.post_try("/notes", |ctx: Ctx| -> Result[Response, WebError] {
+        let note = ctx.json_valid_with[PlainNoteReq](|raw: String| PlainNoteReq.from_json_typed(raw))?
+        return Ok(Response.created_json(note.to_json()))
+    })
+
+    // 1. Valid JSON + valid fields -> 201 Created
+    let valid_body = "{\"username\":\"alice_dev\",\"email\":\"alice@example.com\",\"age\":29,\"role\":\"admin\",\"nickname\":\"ali\",\"address\":{\"city\":\"Boston\",\"zip\":\"02115\"},\"tags\":[{\"name\":\"kova\"},{\"name\":\"web2026\"}]}"
+    let r_ok = app.handle_ctx(Ctx.test_request("POST", "/users", "", "Content-Type: application/json", valid_body))
+    assert_eq(builtin.to[i64](r_ok.status), 201)
+    assert_msg(contains(r_ok.body, "\"username\":\"alice_dev\""), "valid response username")
+    assert_msg(contains(r_ok.body, "\"email\":\"alice@example.com\""), "valid response email")
+
+    // 2. Valid JSON with optional None -> 201 Created
+    let valid_opt_none = "{\"username\":\"bob_dev\",\"email\":\"bob@example.org\",\"age\":40,\"role\":\"viewer\",\"address\":{\"city\":\"Austin\",\"zip\":\"73301\"},\"tags\":[{\"name\":\"core\"}]}"
+    let r_none = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", valid_opt_none))
+    assert_eq(builtin.to[i64](r_none.status), 201)
+
+    // 3. Malformed JSON syntax -> 400 Bad Request
+    let r_bad_syntax = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", "{not valid json"))
+    assert_eq(builtin.to[i64](r_bad_syntax.status), 400)
+    assert_msg(contains(r_bad_syntax.body, "\"code\":\"bad_request\""), "400 code on syntax error")
+
+    // 4. Empty body -> 400 Bad Request
+    let r_empty = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", ""))
+    assert_eq(builtin.to[i64](r_empty.status), 400)
+    assert_msg(contains(r_empty.body, "\"code\":\"bad_request\""), "400 code on empty body")
+
+    // 5. Missing required JSON field -> 400 Bad Request
+    let r_missing = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", "{\"username\":\"alice\"}"))
+    assert_eq(builtin.to[i64](r_missing.status), 400)
+    assert_msg(contains(r_missing.body, "\"code\":\"bad_request\""), "400 code on missing field")
+
+    // 6. Type mismatch in JSON -> 400 Bad Request
+    let r_type = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", "{\"username\":123,\"email\":\"a@b.co\",\"age\":25,\"role\":\"admin\",\"address\":{\"city\":\"NY\",\"zip\":\"10001\"},\"tags\":[{\"name\":\"ok\"}]}"))
+    assert_eq(builtin.to[i64](r_type.status), 400)
+    assert_msg(contains(r_type.body, "\"code\":\"bad_request\""), "400 code on type mismatch")
+
+    // 7. Trailing garbage -> 400 Bad Request
+    let r_trail = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", valid_opt_none + " trailing"))
+    assert_eq(builtin.to[i64](r_trail.status), 400)
+    assert_msg(contains(r_trail.body, "\"code\":\"bad_request\""), "400 code on trailing garbage")
+
+    // 8. Valid JSON + failing @validate rules -> 422 Unprocessable Entity with structured field errors
+    let invalid_body = "{\"username\":\"ab\",\"email\":\"not-an-email\",\"age\":15,\"role\":\"root\",\"nickname\":\"x\",\"address\":{\"city\":\"\",\"zip\":\"ABC\"},\"tags\":[{\"name\":\"!\"}]}"
+    let r_422 = app.handle_ctx(Ctx.test_request("POST", "/users", "", "Content-Type: application/json", invalid_body))
+    assert_eq(builtin.to[i64](r_422.status), 422)
+    assert_msg(r_422.header("content-type") == Some("application/json; charset=utf-8"), "422 json content-type")
+    assert_msg(contains(r_422.body, "\"code\":\"validation_failed\""), "422 top-level code")
+    assert_msg(contains(r_422.body, "\"errors\":["), "422 errors array")
+    assert_msg(contains(r_422.body, "\"field\":\"username\",\"code\":\"min_len\""), "username min_len error")
+    assert_msg(contains(r_422.body, "\"field\":\"email\",\"code\":\"email\""), "email error")
+    assert_msg(contains(r_422.body, "\"field\":\"age\",\"code\":\"min\""), "age range min error")
+    assert_msg(contains(r_422.body, "\"field\":\"role\",\"code\":\"one_of\""), "role one_of error")
+    assert_msg(contains(r_422.body, "\"field\":\"nickname\",\"code\":\"min_len\""), "optional nickname min_len error")
+    assert_msg(contains(r_422.body, "\"field\":\"address.city\",\"code\":\"non_empty\""), "nested address.city error")
+    assert_msg(contains(r_422.body, "\"field\":\"address.zip\",\"code\":\"pattern\",\"message\":\"must be 5-digit zip\""), "nested address.zip custom msg")
+    assert_msg(contains(r_422.body, "\"field\":\"tags[0].name\",\"code\":\"min_len\""), "nested Vec tags[0].name min_len error")
+    assert_msg(contains(r_422.body, "\"field\":\"tags[0].name\",\"code\":\"ascii_alnum\""), "nested Vec tags[0].name ascii_alnum error")
+
+    // 9. Upper bound range check (age > 120) + empty Vec min_len check
+    let invalid_upper = "{\"username\":\"valid_user\",\"email\":\"ok@example.com\",\"age\":150,\"role\":\"member\",\"address\":{\"city\":\"LA\",\"zip\":\"90001\"},\"tags\":[]}"
+    let r_422_upper = app.handle_ctx(Ctx.test_request("POST", "/users", "", "", invalid_upper))
+    assert_eq(builtin.to[i64](r_422_upper.status), 422)
+    assert_msg(contains(r_422_upper.body, "\"field\":\"age\",\"code\":\"max\""), "age range max error")
+    assert_msg(contains(r_422_upper.body, "\"field\":\"tags\",\"code\":\"min_len\""), "empty tags min_len error")
+
+    // 10. Bounded json_valid_max returns 413 when body exceeds limit
+    let r_413 = app.handle_ctx(Ctx.test_request("POST", "/users-bounded", "", "", valid_body))
+    assert_eq(builtin.to[i64](r_413.status), 413)
+    assert_msg(contains(r_413.body, "\"code\":\"payload_too_large\""), "413 payload_too_large")
+
+    // 11. json_valid_with works for structs without JsonBody
+    let r_note_ok = app.handle_ctx(Ctx.test_request("POST", "/notes", "", "", "{\"title\":\"hello\"}"))
+    assert_eq(builtin.to[i64](r_note_ok.status), 201)
+    let r_note_422 = app.handle_ctx(Ctx.test_request("POST", "/notes", "", "", "{\"title\":\"x\"}"))
+    assert_eq(builtin.to[i64](r_note_422.status), 422)
+    assert_msg(contains(r_note_422.body, "\"field\":\"title\",\"code\":\"min_len\""), "json_valid_with 422")
+
+    // 12. Direct ctx.json[T]() skips validation
+    let raw_ctx = Ctx.test_request("POST", "/raw", "", "", invalid_body)
+    let parsed_unvalidated = raw_ctx.json[CreateUserReq]()
+    assert_msg(match parsed_unvalidated {
+        Ok(move u) => u.username == "ab" && u.age == 15,
+        Err(_) => false,
+    }, "ctx.json[T]() decodes without validation")
+}
+
+@derive(Json, JsonBody, Validate)
+pub struct WebhookReq {
+    @validate(url: true)
+    pub endpoint: String,
+    @validate(uuid: true)
+    pub request_id: String,
+    @validate(min: 0, max: 100)
+    pub weight: f64,
+}
+
+@test("ctx.json_valid[T]() validates url, uuid, float range, and WebError.from_validation_errors")
+fn test_ctx_json_valid_url_uuid_float_and_manual_errors() {
+    let ok_ctx = Ctx.test_request(
+        "POST",
+        "/webhooks",
+        "",
+        "",
+        "{\"endpoint\":\"https://hooks.kova.dev/v1\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"weight\":42.5}"
+    )
+    let ok_res = ok_ctx.json_valid[WebhookReq]()
+    assert_msg(match ok_res {
+        Ok(w) => w.endpoint == "https://hooks.kova.dev/v1" && w.weight > 42.0,
+        Err(_) => false,
+    }, "valid webhook passes")
+
+    let bad_ctx = Ctx.test_request(
+        "POST",
+        "/webhooks",
+        "",
+        "",
+        "{\"endpoint\":\"not-a-url\",\"request_id\":\"not-a-uuid\",\"weight\":150.5}"
+    )
+    let bad_resp = match bad_ctx.json_valid[WebhookReq]() {
+        Ok(_) => Response.ok_text("unexpected"),
+        Err(err) => Response.error(err),
+    }
+    assert_eq(builtin.to[i64](bad_resp.status), 422)
+    assert_msg(contains(bad_resp.body, "\"field\":\"endpoint\",\"code\":\"url\""), "url rule 422")
+    assert_msg(contains(bad_resp.body, "\"field\":\"request_id\",\"code\":\"uuid\""), "uuid rule 422")
+    assert_msg(contains(bad_resp.body, "\"field\":\"weight\",\"code\":\"max\""), "float max rule 422")
+
+    // Manual WebError.from_validation_errors helper
+    let mut manual = ValidationErrors.new()
+    manual.add("password", "custom", "must include a digit")
+    let manual_resp = Response.error(WebError.from_validation_errors(move manual))
+    assert_eq(builtin.to[i64](manual_resp.status), 422)
+    assert_msg(contains(manual_resp.body, "\"code\":\"validation_failed\""), "manual 422 code")
+    assert_msg(contains(manual_resp.body, "\"field\":\"password\",\"code\":\"custom\",\"message\":\"must include a digit\""), "manual field error")
+}

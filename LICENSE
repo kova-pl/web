@@ -1,0 +1,20 @@
+Kova Dual License (Apache-2.0 OR MIT)
+
+Copyright (c) 2025-2026 Kova Contributors
+
+Unless explicitly stated otherwise, original Kova code in this repository is
+dual-licensed under either of:
+
+  * Apache License, Version 2.0 (LICENSE-APACHE)
+  * MIT License (LICENSE-MIT)
+
+at your option (SPDX-License-Identifier: Apache-2.0 OR MIT). You may use,
+modify, and distribute original Kova code under either license.
+
+Third-party components retain their own copyright notices and license terms
+and are not relicensed under these terms.
+
+Brand and Artwork Notice:
+The Kova name and logos are trademarks stewarded by the Kova Project
+maintainers. Brand artwork under `assets/brand/` is copyrighted by its
+respective authors and is excluded from Apache-2.0 OR MIT. See TRADEMARK.md.
