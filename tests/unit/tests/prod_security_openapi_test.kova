@@ -9,7 +9,7 @@ import std.validate.{validate}
 import web.{
     json_schema, OpenApiInfo, RouteMeta, Jwk, Jwks, JwtAuth, jwt_sign, SessionStore,
     SessionMiddleware, SecurityHeaders, RealIp, CsrfGuard, Router, Ctx, Response,
-    TestApp, Timeout, VirtualClock, JsonBody, WebError,
+    MultipartLimits, TestApp, Timeout, VirtualClock, JsonBody, WebError,
 }
 
 @test("TestApp dispatches extractors and observes the exact virtual timeout boundary")
@@ -201,4 +201,31 @@ fn test_typed_client() {
     assert_msg(res.header("x-frame-options") == Some("DENY"), "group middleware")
     let msg = res.json[EchoMessage]() catch { assert_msg(false, "decode"); return }
     assert_msg(msg.value == "ok", "round trip")
+}
+
+@test("TestApp preserves non-UTF-8 multipart file bytes")
+fn test_binary_upload() {
+    let r = Router.new()
+    defer r.destroy()
+    let _ = r.post("/upload", |ctx: Ctx| -> Response {
+        let mut parser = ctx.multipart(MultipartLimits {}) catch { return Response.text(400, "open") }
+        let _ = parser.next_part() catch { return Response.text(400, "part") }
+        let chunk = parser.read_chunk() catch { return Response.text(400, "chunk") }
+        let Some(move data) = chunk else { return Response.text(400, "empty") }
+        defer data.drop()
+        if data.len() != 2 || data.at(0) != Some(255) || data.at(1) != Some(0) {
+            return Response.text(400, "corrupt")
+        }
+        return Response.no_content()
+    })
+    let mut body = Bytes.from_str("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n") catch {
+        assert_msg(false, "body"); return
+    }
+    defer body.drop()
+    body.push_byte(255) catch { assert_msg(false, "byte") }
+    body.push_byte(0) catch { assert_msg(false, "nul") }
+    body.append_str("\r\n--x--\r\n") catch { assert_msg(false, "boundary") }
+    let response = TestApp.new(r).post("/upload").header("Content-Type", "multipart/form-data; boundary=x")
+        .bytes(body).send()
+    assert_msg(response.status == 204, response.body)
 }

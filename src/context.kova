@@ -551,6 +551,7 @@ pub struct Ctx {
     pub raw_query_str: String,
     pub raw_headers: String,
     raw_body_len: i64,
+    buffered_body: Option[ByteString] = None,
     body_utf8: String,
     body_is_utf8: bool,
     pub params: RouteParams,
@@ -636,7 +637,11 @@ impl Ctx {
             bound.max_total_bytes = self.upload_limit
         }
         if self.body_len() > bound.max_total_bytes { return Err(MultipartError.TooLarge) }
-        return MultipartParser.open(self.header("content-type") ?? "", self.incoming, self.body_utf8, bound)
+        let content_type = self.header("content-type") ?? ""
+        if let Some(data) = self.buffered_body {
+            return MultipartParser.open_buffer(content_type, None, data, bound)
+        }
+        return MultipartParser.open(content_type, self.incoming, self.body_utf8, bound)
     }
 
     pub fn with_alpn(mut self, protocol: String) -> Ctx {

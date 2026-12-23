@@ -78,6 +78,7 @@ impl TestRequest {
         ctx.peer_ip = self.peer_ip
         if let Some(data) = self.data {
             let text = data.as_text()
+            ctx.buffered_body = Some(data)
             ctx.raw_body_len = data.len()
             ctx.body_is_utf8 = text != None
             ctx.body_utf8 = text ?? ""

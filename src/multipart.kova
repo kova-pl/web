@@ -2,6 +2,7 @@
 package web
 
 import std.bytes.{Bytes}
+import std.encoding.{ByteString}
 import std.bytes.bytesize.{ByteSize}
 import std.http.server.{header_value}
 import std.http.wire.{HttpBodyReader}
@@ -77,6 +78,12 @@ pub struct MultipartParser {
 impl MultipartParser {
     pub fn open(content_type: String, reader: Option[HttpBodyReader], body: String,
         limits: MultipartLimits) -> Result[MultipartParser, MultipartError] {
+        if byte_len(body) > limits.max_total_bytes { return Err(MultipartError.TooLarge) }
+        return MultipartParser.open_buffer(content_type, reader, ByteString.from_str(body), limits)
+    }
+
+    fn open_buffer(content_type: String, reader: Option[HttpBodyReader], body: ByteString,
+        limits: MultipartLimits) -> Result[MultipartParser, MultipartError] {
         if media_type(content_type) != "multipart/form-data" { return Err(MultipartError.Malformed) }
         let Some(boundary) = parameter(content_type, "boundary") else { return Err(MultipartError.Malformed) }
         let n = byte_len(boundary)
@@ -87,11 +94,11 @@ impl MultipartParser {
             if ch < 32 || ch > 126 { return Err(MultipartError.Malformed) }
             i += 1
         }
-        if byte_len(body) > limits.max_total_bytes { return Err(MultipartError.TooLarge) }
-        let buffer = Bytes.from_str(body) catch { return Err(MultipartError.ReadFailed) }
+        if body.len() > limits.max_total_bytes { return Err(MultipartError.TooLarge) }
+        let buffer = body.to_bytes() catch { return Err(MultipartError.ReadFailed) }
         return Ok(MultipartParser {
             reader: reader, buffer: move buffer, pos: 0, marker: "\r\n--" + boundary,
-            limits: limits, total: byte_len(body), parts: 0, part_bytes: 0,
+            limits: limits, total: body.len(), parts: 0, part_bytes: 0,
             active: false, finished: false, eof: false,
         })
     }
