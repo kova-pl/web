@@ -5,6 +5,7 @@ import gzip
 import http.client
 import os
 from pathlib import Path
+import platform
 import socket
 import ssl
 import subprocess
@@ -149,8 +150,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="web-protocols-") as tmp:
         root = Path(tmp)
         binary = root / "live"
-        run_checked([str(resolve_kova_bin()), "build", "tests/live.kova", "-o", str(binary)],
-                    UNIT_TEST_DIR, "build:live")
+        build_cmd = [str(resolve_kova_bin()), "build", "tests/live.kova", "-o", str(binary)]
+        if platform.system() == "Linux":
+            # std.tls loads system OpenSSL dynamically via dlopen, requiring glibc on Linux.
+            build_cmd.append("--libc=gnu")
+        run_checked(build_cmd, UNIT_TEST_DIR, "build:live")
         assets = root / "assets"
         assets.mkdir()
         data = b"abcdef012345"
