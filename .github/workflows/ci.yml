@@ -43,7 +43,7 @@ jobs:
 
       - name: Install Kova toolchain (pinned nightly)
         id: setup-kova
-        uses: kova-pl/setup-kova@v0
+        uses: kova-pl/setup-kova@main
         with:
           version: "0.0.0-nightly.202612240824"
           token: ${{ secrets.GITHUB_TOKEN }}
