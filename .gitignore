@@ -1,5 +1,6 @@
 # Build outputs & temporary files
 build/
+native/build/
 .kova-cache/
 .kova-deps/
 kova.lock

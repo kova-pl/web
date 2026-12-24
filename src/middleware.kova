@@ -48,6 +48,7 @@ pub enum Middleware {
     Sessions(SessionStore),
     Bearer(JwtAuth),
     Timed(i64),
+    ResponseHeader(String, String),
 }
 
 pub fn middleware_fn(mw: CustomMiddleware) -> Middleware {
@@ -501,6 +502,7 @@ impl Middleware {
             Middleware.Sessions(config) => config.apply(ctx, next),
             Middleware.Bearer(config) => config.apply(ctx, next),
             Middleware.Timed(budget_ns) => Timeout.apply(ctx, next, budget_ns),
+            Middleware.ResponseHeader(name, value) => next.run(ctx).with_header_if_absent(name, value),
         }
     }
 }

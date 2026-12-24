@@ -1,0 +1,623 @@
+package transport_h2_h3_test
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.process.{env_get}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+import web.{BodyLimit, Ctx, RequestId, Response, Router}
+import web.transport.{transport_abi_version}
+import web.transport.h2.{
+    H2ClientConn, H2Config, H2Err, H2EventKind, H2Header, H2Listener, H2ServerConn,
+}
+import web.transport.quic.{QuicConfig, QuicConn, QuicEndpoint, QuicErr, QuicStreamId}
+import web.transport.h3.{
+    H3Client, H3Config, H3Err, H3Header, H3Server, alt_svc_middleware,
+}
+
+fn make_test_router() -> Router {
+    let app = Router.new()
+    let _ = app.use_middleware(RequestId.new())
+    let _ = app.use_middleware(alt_svc_middleware(4433, 3600))
+    let _ = app.get("/items/:id", |ctx: Ctx| -> Response {
+        let id = ctx.param("id") ?? "missing"
+        let tag = ctx.query_or("tag", "none")
+        let proto = ctx.alpn() ?? "unknown"
+        return Response.ok_json(
+            "{\"id\":\"" + id + "\",\"tag\":\"" + tag + "\",\"proto\":\"" + proto + "\"}"
+        )
+    })
+    let _ = app.post("/echo", |ctx: Ctx| -> Response {
+        let body = ctx.body_text(65536) catch { return Response.text(400, "bad body") }
+        let hdr = ctx.header("x-custom") ?? ""
+        return Response.ok_text(body + "|" + hdr + "|" + (ctx.alpn() ?? ""))
+    })
+    let _ = app.post("/raw-len", |ctx: Ctx| -> Response {
+        let utf8_ok = match ctx.body_text(65536) {
+            Ok(_) => "utf8",
+            Err(_) => "binary",
+        }
+        return Response.ok_text(fmt_i64(ctx.body_len()) + ":" + utf8_ok)
+    })
+    return app
+}
+
+fn pump_h2_pair(mut cli: H2ClientConn, mut srv: H2ServerConn) -> void {
+    let mut round: i64 = 0
+    while round < 16 {
+        let mut progressed = false
+        let out_c = cli.drain(16384) catch { break }
+        if !out_c.is_empty() {
+            let _ = srv.feed(out_c.as_slice()) catch { break }
+            progressed = true
+        }
+
+        let out_s = srv.drain(16384) catch { break }
+        if !out_s.is_empty() {
+            let _ = cli.feed(out_s.as_slice()) catch { break }
+            progressed = true
+        }
+
+        if !progressed { break }
+        round += 1
+    }
+}
+
+@test
+fn test_transport_abi_version() {
+    assert_eq(transport_abi_version(), 1)
+}
+
+@test
+fn test_h2_sansio_multiplex_flow_control_and_goaway() {
+    let cfg = H2Config.default()
+        .with_max_concurrent_streams(64)
+        .with_initial_window_size(65535)
+        .with_max_frame_size(16384)
+    let mut cli = H2ClientConn.new_sansio(cfg) catch { assert(false); return }
+    let mut srv = H2ServerConn.new_sansio(cfg) catch { assert(false); return }
+
+    pump_h2_pair(mut cli, mut srv)
+
+    let mut hdrs = Vec[H2Header].new()
+    hdrs.push(H2Header.new("X-Trace", "stream-one"))
+
+    let empty_body = Bytes.new()
+    let body_part1 = Bytes.from_str("hello-") catch { assert(false); return }
+    let body_part2 = Bytes.from_str("streamed") catch { assert(false); return }
+
+    // Stream 1: open without END_STREAM, then stream DATA chunk with END_STREAM
+    let s1 = cli.submit_request("POST", "/echo", hdrs.as_slice(), body_part1.as_slice(), false) catch {
+        assert(false)
+        return
+    }
+    assert_eq(s1, 1)
+    cli.send_data(s1, body_part2.as_slice(), true) catch { assert(false); return }
+
+    // Stream 3: multiplexed GET in flight simultaneously
+    let s2 = cli.submit_request("GET", "/items/42?tag=fast", hdrs.as_slice(), empty_body.as_slice(), true) catch {
+        assert(false)
+        return
+    }
+    assert_eq(s2, 3)
+
+    // Flow-control window update + PING
+    cli.consume_window(0, 8192) catch { assert(false); return }
+    cli.ping(123456789) catch { assert(false); return }
+
+    pump_h2_pair(mut cli, mut srv)
+
+    // Verify server received both streams & flow-control windows are positive
+    let win = cli.flow_window(0) catch { assert(false); return }
+    assert(win.conn_send > 0 && win.conn_recv > 0)
+
+    let mut s1_body = Bytes.new()
+    let mut seen_s1_hdr = false
+    let mut seen_s2_hdr = false
+    let mut steps: i64 = 0
+    while steps < 32 {
+        let ev = srv.poll_event(0) catch { assert(false); return }
+        match ev.kind {
+            H2EventKind.None => { break },
+            H2EventKind.Headers => {
+                if ev.stream_id == s1 { seen_s1_hdr = true }
+                if ev.stream_id == s2 { seen_s2_hdr = true }
+            },
+            H2EventKind.Data => {
+                if ev.stream_id == s1 && ev.payload.len() > 0 {
+                    s1_body.append(ev.payload.as_slice()) catch { assert(false); return }
+                }
+            },
+            _ => {},
+        }
+        steps += 1
+    }
+    assert(seen_s1_hdr)
+    assert(seen_s2_hdr)
+    assert_eq(s1_body.to_str() catch { "" }, "hello-streamed")
+
+    // Respond out-of-order: stream 3 first, then stream 1, then GOAWAY
+    let mut rh = Vec[H2Header].new()
+    rh.push(H2Header.new("content-type", "text/plain"))
+    let r2_bytes = Bytes.from_str("resp-two") catch { assert(false); return }
+    let r1_bytes = Bytes.from_str("resp-one") catch { assert(false); return }
+    let dbg_bytes = Bytes.from_str("draining") catch { assert(false); return }
+
+    srv.submit_response(s2, 200, rh.as_slice(), r2_bytes.as_slice(), true) catch { assert(false); return }
+    srv.submit_response(s1, 201, rh.as_slice(), r1_bytes.as_slice(), true) catch { assert(false); return }
+    srv.goaway(s2, 0, dbg_bytes.as_slice()) catch { assert(false); return }
+
+    pump_h2_pair(mut cli, mut srv)
+
+    let mut got_r1 = false
+    let mut got_r2 = false
+    let mut got_goaway = false
+    let mut got_ping = false
+    steps = 0
+    while steps < 32 {
+        let ev = cli.poll_event(0) catch { assert(false); return }
+        match ev.kind {
+            H2EventKind.None => { break },
+            H2EventKind.Data => {
+                let txt = ev.payload.to_str() catch { "" }
+                if ev.stream_id == s1 && txt == "resp-one" { got_r1 = true }
+                if ev.stream_id == s2 && txt == "resp-two" { got_r2 = true }
+            },
+            H2EventKind.Goaway => {
+                if ev.stream_id == s2 && ev.flags_or_err == 0 { got_goaway = true }
+            },
+            H2EventKind.PingAck => { got_ping = true },
+            _ => {},
+        }
+        steps += 1
+    }
+    assert(got_r1)
+    assert(got_r2)
+    assert(got_goaway)
+    assert(got_ping)
+}
+
+@test
+fn test_h2_tcp_loopback_multiplex_router() {
+    let app = make_test_router()
+    defer app.destroy()
+
+    let cfg = H2Config.default().with_request_timeout_ms(5000)
+    let mut listener = H2Listener.bind_h2c("127.0.0.1", 0, cfg) catch { assert(false); return }
+    let port = listener.local_port()
+    assert(port > 0)
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+
+    scope.spawn(move || {
+        let mut srv_conn = listener.accept(5000) catch { return }
+        let _ = srv_conn.serve_router(app, 3, 5000)
+        // Drive briefly so client reads all queued frames
+        let _ = srv_conn.pump(100)
+    }) catch { assert(false); return }
+
+    let mut cli = H2ClientConn.connect_h2c("127.0.0.1", port, cfg) catch { assert(false); return }
+    assert_eq(cli.alpn(), "h2c")
+
+    let mut hdrs = Vec[H2Header].new()
+    hdrs.push(H2Header.new("X-Custom", "kova-h2"))
+    let empty = Bytes.new()
+    let payload = Bytes.from_str("hello-h2-router") catch { assert(false); return }
+
+    // Fire 3 requests over the same multiplexed H2 TCP connection
+    let r1 = cli.request("GET", "/items/77?tag=loop", hdrs.as_slice(), empty.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(r1.status, 200)
+    assert_eq(r1.body_str(), "{\"id\":\"77\",\"tag\":\"loop\",\"proto\":\"h2c\"}")
+    assert(r1.header("x-request-id").is_some())
+    assert_eq(r1.header("alt-svc") ?? "", "h3=\":4433\"; ma=3600")
+
+    let r2 = cli.request("POST", "/echo", hdrs.as_slice(), payload.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(r2.status, 200)
+    assert_eq(r2.body_str(), "hello-h2-router|kova-h2|h2c")
+
+    let r3 = cli.request("GET", "/missing-route", hdrs.as_slice(), empty.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(r3.status, 404)
+
+    cli.close()
+    scope.join() catch {}
+    scope.destroy()
+}
+
+@test
+fn test_h2_tls_loopback_router() {
+    let Some(cert) = env_get("KOVA_TEST_CERT") else { return }
+    let Some(key) = env_get("KOVA_TEST_KEY") else { return }
+
+    let app = make_test_router()
+    defer app.destroy()
+
+    let scfg = H2Config.default().with_tls_cert(cert, key).with_request_timeout_ms(5000)
+    let mut listener = H2Listener.bind_tls("127.0.0.1", 0, scfg) catch { assert(false); return }
+    let port = listener.local_port()
+    assert(port > 0)
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+
+    scope.spawn(move || {
+        let mut srv_conn = listener.accept(5000) catch { return }
+        let _ = srv_conn.serve_router(app, 1, 5000)
+        let _ = srv_conn.pump(100)
+    }) catch { assert(false); return }
+
+    let ccfg = H2Config.default().with_tls_ca(cert).with_request_timeout_ms(5000)
+    let mut cli = H2ClientConn.connect_tls("127.0.0.1", port, "localhost", ccfg) catch {
+        assert(false)
+        return
+    }
+    assert_eq(cli.alpn(), "h2")
+
+    let mut hdrs = Vec[H2Header].new()
+    let empty = Bytes.new()
+
+    let resp = cli.request("GET", "/items/99?tag=tls", hdrs.as_slice(), empty.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(resp.status, 200)
+    assert_eq(resp.body_str(), "{\"id\":\"99\",\"tag\":\"tls\",\"proto\":\"h2\"}")
+
+    cli.close()
+    scope.join() catch {}
+    scope.destroy()
+}
+
+@test
+fn test_quic_loopback_streams_and_datagrams() {
+    let Some(cert) = env_get("KOVA_TEST_CERT") else { return }
+    let Some(key) = env_get("KOVA_TEST_KEY") else { return }
+
+    let scfg = QuicConfig.default()
+        .with_alpn("kova-quic")
+        .with_cert_key(cert, key)
+        .with_enable_datagrams(true)
+        .with_max_datagram_frame_size(1200)
+
+    let mut sep = QuicEndpoint.bind_server("127.0.0.1", 0, scfg) catch { assert(false); return }
+    let port = sep.local_port()
+    assert(port > 0)
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+
+    scope.spawn(move || {
+        let mut sconn = sep.accept(5000) catch { return }
+        assert(sconn.is_established())
+
+        // Read multi-chunk bidi stream & reply
+        let mut bacc = Bytes.new()
+        let mut bsid = QuicStreamId.from_raw(0)
+        let mut bdone = false
+        while !bdone {
+            let chunk = sconn.poll_stream(4096, 3000) catch { return }
+            assert(chunk.stream_id.is_bidi())
+            bsid = chunk.stream_id
+            if chunk.data.len() > 0 {
+                bacc.append(chunk.data.as_slice()) catch { return }
+            }
+            if chunk.fin { bdone = true }
+        }
+        assert_eq(bacc.to_str() catch { "" }, "hello-quic-bidi")
+        let reply = Bytes.from_str("ack-quic-bidi") catch { return }
+        let _ = sconn.write_stream(bsid, reply.as_slice(), true)
+
+        // Read uni stream
+        let uchunk = sconn.poll_stream(4096, 3000) catch { return }
+        assert(uchunk.stream_id.is_uni())
+        assert_eq(uchunk.data_str(), "uni-telemetry")
+
+        // Read datagram & echo datagram
+        let dgram = sconn.recv_datagram(3000) catch { return }
+        assert_eq(dgram.to_str() catch { "" }, "dg-ping")
+        let dpong = Bytes.from_str("dg-pong") catch { return }
+        let _ = sconn.send_datagram(dpong.as_slice())
+
+        let mut i: i64 = 0
+        while i < 15 {
+            let _ = sconn.drive(15)
+            i += 1
+        }
+    }) catch { assert(false); return }
+
+    let ccfg = QuicConfig.default()
+        .with_alpn("kova-quic")
+        .with_ca(cert)
+        .with_enable_datagrams(true)
+        .with_max_datagram_frame_size(1200)
+
+    let mut cep = QuicEndpoint.bind_client("127.0.0.1", 0, ccfg) catch { assert(false); return }
+    let mut cconn = cep.connect("127.0.0.1", port, "localhost", 5000) catch { assert(false); return }
+    assert(cconn.is_established())
+    assert_eq(cconn.alpn(), "kova-quic")
+
+    // Bidi stream round-trip (2 sequential writes before FIN)
+    let bidi = cconn.open_bidi_stream() catch { assert(false); return }
+    assert(bidi.is_bidi() && bidi.is_client_initiated())
+    let bmsg1 = Bytes.from_str("hello-") catch { assert(false); return }
+    let bmsg2 = Bytes.from_str("quic-bidi") catch { assert(false); return }
+    let _ = cconn.write_stream(bidi, bmsg1.as_slice(), false) catch { assert(false); return }
+    let _ = cconn.write_stream(bidi, bmsg2.as_slice(), true) catch { assert(false); return }
+    let breply = cconn.read_stream(bidi, 4096, 3000) catch { assert(false); return }
+    assert_eq(breply.data_str(), "ack-quic-bidi")
+    assert(breply.fin)
+
+    // Uni stream
+    let uni = cconn.open_uni_stream() catch { assert(false); return }
+    assert(uni.is_uni() && uni.is_client_initiated())
+    let umsg = Bytes.from_str("uni-telemetry") catch { assert(false); return }
+    let _ = cconn.write_stream(uni, umsg.as_slice(), true) catch { assert(false); return }
+
+    // RFC 9221 Datagram round-trip
+    assert(cconn.max_datagram_size() >= 100)
+    let dping = Bytes.from_str("dg-ping") catch { assert(false); return }
+    cconn.send_datagram(dping.as_slice()) catch { assert(false); return }
+    let dresp = cconn.recv_datagram(3000) catch { assert(false); return }
+    assert_eq(dresp.to_str() catch { "" }, "dg-pong")
+
+    let _ = cconn.close_with(0, "done")
+    cconn.close()
+    cep.close()
+    scope.join() catch {}
+    scope.destroy()
+}
+
+@test
+fn test_h3_loopback_qpack_multiplex_router() {
+    let Some(cert) = env_get("KOVA_TEST_CERT") else { return }
+    let Some(key) = env_get("KOVA_TEST_KEY") else { return }
+
+    let app = make_test_router()
+    defer app.destroy()
+
+    let scfg = H3Config.default()
+        .with_cert_key(cert, key)
+        .with_qpack_max_dtable_capacity(4096)
+        .with_qpack_blocked_streams(64)
+
+    let mut srv = H3Server.bind("127.0.0.1", 0, scfg) catch { assert(false); return }
+    let port = srv.local_port()
+    assert(port > 0)
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+
+    scope.spawn(move || {
+        let served = srv.serve_requests(app, 2, 5000) catch { return }
+        assert_eq(served, 2)
+        let _ = srv.goaway(0)
+        let _ = srv.drive(50)
+    }) catch { assert(false); return }
+
+    let ccfg = H3Config.default()
+        .with_ca(cert)
+        .with_qpack_max_dtable_capacity(4096)
+
+    let mut cli = H3Client.connect("127.0.0.1", port, "localhost", ccfg) catch { assert(false); return }
+
+    let mut hdrs = Vec[H3Header].new()
+    hdrs.push(H3Header.new("X-Custom", "kova-h3"))
+    let empty = Bytes.new()
+    let body = Bytes.from_str("hello-h3-qpack") catch { assert(false); return }
+
+    // Submit 2 concurrent multiplexed HTTP/3 requests before awaiting responses!
+    let sid1 = cli.submit_request("GET", "/items/303?tag=quic", hdrs.as_slice(), empty.as_slice()) catch {
+        assert(false)
+        return
+    }
+    let sid2 = cli.submit_request("POST", "/echo", hdrs.as_slice(), body.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert(sid2 > sid1)
+
+    let resp2 = cli.recv_response(sid2, 5000) catch { assert(false); return }
+    assert_eq(resp2.status, 200)
+    assert_eq(resp2.body_str(), "hello-h3-qpack|kova-h3|h3")
+
+    let resp1 = cli.recv_response(sid1, 5000) catch { assert(false); return }
+    assert_eq(resp1.status, 200)
+    assert_eq(resp1.body_str(), "{\"id\":\"303\",\"tag\":\"quic\",\"proto\":\"h3\"}")
+    assert(resp1.header("x-request-id").is_some())
+
+    let _ = cli.shutdown()
+    cli.close()
+    scope.join() catch {}
+    scope.destroy()
+}
+
+@test
+fn test_h2_out_of_order_multiplex_and_binary_body_limit() {
+    let app = make_test_router()
+    defer app.destroy()
+    let _ = app.use_middleware(BodyLimit.new(16))
+
+    let cfg = H2Config.default().with_request_timeout_ms(5000)
+    let mut listener = H2Listener.bind_h2c("127.0.0.1", 0, cfg) catch { assert(false); return }
+    let port = listener.local_port()
+    assert(port > 0)
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+
+    scope.spawn(move || {
+        let mut srv_conn = listener.accept(5000) catch { return }
+        let _ = srv_conn.serve_router(app, 4, 5000)
+        let _ = srv_conn.pump(100)
+    }) catch { assert(false); return }
+
+    let mut cli = H2ClientConn.connect_h2c("127.0.0.1", port, cfg) catch { assert(false); return }
+    let mut hdrs = Vec[H2Header].new()
+    hdrs.push(H2Header.new("X-Custom", "ooo"))
+    let empty = Bytes.new()
+    let small_txt = Bytes.from_str("hi-ooo") catch { assert(false); return }
+
+    // 1. Out-of-order client multiplexing: submit sid1 & sid2, receive sid2 FIRST then sid1!
+    let sid1 = cli.submit_request("GET", "/items/11?tag=first", hdrs.as_slice(), empty.as_slice(), true) catch {
+        assert(false)
+        return
+    }
+    let sid2 = cli.submit_request("POST", "/echo", hdrs.as_slice(), small_txt.as_slice(), true) catch {
+        assert(false)
+        return
+    }
+    assert(sid2 > sid1)
+
+    let resp2 = cli.recv_response(sid2, 5000) catch { assert(false); return }
+    assert_eq(resp2.status, 200)
+    assert_eq(resp2.body_str(), "hi-ooo|ooo|h2c")
+
+    let resp1 = cli.recv_response(sid1, 5000) catch { assert(false); return }
+    assert_eq(resp1.status, 200)
+    assert_eq(resp1.body_str(), "{\"id\":\"11\",\"tag\":\"first\",\"proto\":\"h2c\"}")
+
+    // 2. Non-UTF-8 binary body within limit preserves exact raw_body_len and binary flag
+    let mut bin5 = Bytes.new()
+    bin5.push_byte(255) catch { assert(false); return }
+    bin5.push_byte(254) catch { assert(false); return }
+    bin5.push_byte(0) catch { assert(false); return }
+    bin5.push_byte(128) catch { assert(false); return }
+    bin5.push_byte(65) catch { assert(false); return }
+    let r_bin = cli.request("POST", "/raw-len", hdrs.as_slice(), bin5.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(r_bin.status, 200)
+    assert_eq(r_bin.body_str(), "5:binary")
+
+    // 3. Non-UTF-8 binary body exceeding BodyLimit(16) returns 413 Payload Too Large
+    let mut bin20 = Bytes.new()
+    let mut j: i64 = 0
+    while j < 20 {
+        bin20.push_byte(255) catch { assert(false); return }
+        j += 1
+    }
+    let r_big = cli.request("POST", "/raw-len", hdrs.as_slice(), bin20.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(r_big.status, 413)
+
+    cli.close()
+    scope.join() catch {}
+    scope.destroy()
+}
+
+@test
+fn test_h3_binary_body_limit() {
+    let Some(cert) = env_get("KOVA_TEST_CERT") else { return }
+    let Some(key) = env_get("KOVA_TEST_KEY") else { return }
+
+    let app = make_test_router()
+    defer app.destroy()
+    let _ = app.use_middleware(BodyLimit.new(16))
+
+    let scfg = H3Config.default().with_cert_key(cert, key)
+    let mut srv = H3Server.bind("127.0.0.1", 0, scfg) catch { assert(false); return }
+    let port = srv.local_port()
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+
+    scope.spawn(move || {
+        let _ = srv.serve_requests(app, 2, 5000)
+        let _ = srv.drive(50)
+    }) catch { assert(false); return }
+
+    let ccfg = H3Config.default().with_ca(cert)
+    let mut cli = H3Client.connect("127.0.0.1", port, "localhost", ccfg) catch { assert(false); return }
+    let hdrs = Vec[H3Header].new()
+
+    // Non-UTF-8 5-byte binary body preserves raw length & non-UTF-8 flag
+    let mut bin5 = Bytes.new()
+    bin5.push_byte(255) catch { assert(false); return }
+    bin5.push_byte(254) catch { assert(false); return }
+    bin5.push_byte(0) catch { assert(false); return }
+    bin5.push_byte(128) catch { assert(false); return }
+    bin5.push_byte(65) catch { assert(false); return }
+    let r1 = cli.request("POST", "/raw-len", hdrs.as_slice(), bin5.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(r1.status, 200)
+    assert_eq(r1.body_str(), "5:binary")
+
+    // Non-UTF-8 20-byte binary body triggers BodyLimit(16) -> 413
+    let mut bin20 = Bytes.new()
+    let mut j: i64 = 0
+    while j < 20 {
+        bin20.push_byte(255) catch { assert(false); return }
+        j += 1
+    }
+    let r2 = cli.request("POST", "/raw-len", hdrs.as_slice(), bin20.as_slice(), 5000) catch {
+        assert(false)
+        return
+    }
+    assert_eq(r2.status, 413)
+
+    let _ = cli.shutdown()
+    cli.close()
+    scope.join() catch {}
+    scope.destroy()
+}
+
+@test
+fn test_h2_interim_1xx_and_interior_nul_rejection() {
+    // 1. Interim 103 Early Hints followed by final 200 OK on sans-IO H2 client
+    let cfg = H2Config.default()
+    let mut cli = H2ClientConn.new_sansio(cfg) catch { assert(false); return }
+    let mut srv = H2ServerConn.new_sansio(cfg) catch { assert(false); return }
+    pump_h2_pair(mut cli, mut srv)
+
+    let hdrs = Vec[H2Header].new()
+    let empty = Bytes.new()
+    let sid = cli.submit_request("GET", "/hints", hdrs.as_slice(), empty.as_slice(), true) catch {
+        assert(false)
+        return
+    }
+    pump_h2_pair(mut cli, mut srv)
+
+    let mut early = Vec[H2Header].new()
+    early.push(H2Header.new("link", "</app.css>; rel=preload"))
+    srv.submit_response(sid, 103, early.as_slice(), empty.as_slice(), false) catch { assert(false); return }
+
+    let mut final_hdrs = Vec[H2Header].new()
+    final_hdrs.push(H2Header.new("x-final", "yes"))
+    let body = Bytes.from_str("after-103") catch { assert(false); return }
+    srv.submit_response(sid, 200, final_hdrs.as_slice(), body.as_slice(), true) catch { assert(false); return }
+    pump_h2_pair(mut cli, mut srv)
+
+    let resp = cli.recv_response(sid, 0) catch { assert(false); return }
+    assert_eq(resp.status, 200)
+    assert_eq(resp.header("x-final") ?? "", "yes")
+    assert_eq(resp.body_str(), "after-103")
+
+    // 2. Interior NUL in config strings is rejected as InvalidConfig (never degraded to NULL)
+    let bad_cfg = H2Config.default().with_tls_ca("bad\0ca.pem")
+    let bad_res = H2ClientConn.new_sansio(bad_cfg)
+    match bad_res {
+        Err(H2Err.InvalidConfig) => {},
+        _ => { assert(false) },
+    }
+}

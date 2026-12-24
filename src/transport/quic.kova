@@ -1,0 +1,628 @@
+//! Backend-agnostic QUIC transport layer (`web.transport.quic`).
+//!
+//! Provides RAII `@unique` `QuicEndpoint` and `QuicConn` handles with TLS 1.3
+//! ALPN negotiation, bidirectional and unidirectional streams, flow control,
+//! stream reset / stop-sending, and unreliable datagrams over UDP.
+
+package web.transport.quic
+
+import std.bytes.{Bytes}
+import std.ffi.{OutPtr}
+import web.transport.codec.{bytes_slice_to_string, cstr_ptr, slice_ptr, try_to_cstr}
+
+const ABI_OK: i32 = 0
+const ABI_ERR_INVALID: i32 = -1
+const ABI_ERR_IO: i32 = -2
+const ABI_ERR_TLS: i32 = -3
+const ABI_ERR_PROTOCOL: i32 = -4
+const ABI_ERR_STREAM_RESET: i32 = -7
+const ABI_ERR_TIMED_OUT: i32 = -11
+const ABI_ERR_CANCELED: i32 = -12
+const ABI_ERR_CLOSED: i32 = -13
+const ABI_ERR_WOULD_BLOCK: i32 = -14
+const ABI_ERR_OUT_OF_MEMORY: i32 = -15
+const ABI_ERR_HANDSHAKE: i32 = -16
+const ABI_ERR_STREAM_LIMIT: i32 = -17
+const ABI_ERR_DATAGRAM_TOO_LARGE: i32 = -18
+const ABI_ERR_DATAGRAM_UNSUPP: i32 = -19
+const ABI_ERR_BUFFER_TOO_SMALL: i32 = -21
+
+@repr(.c)
+struct RawQuicConfig {
+    alpn: *const u8,
+    cert_file: *const u8,
+    key_file: *const u8,
+    ca_file: *const u8,
+    insecure_skip_verify: i32,
+    enable_datagrams: i32,
+    max_idle_timeout_ms: u64,
+    initial_max_data: u64,
+    initial_max_stream_data_bidi: u64,
+    initial_max_stream_data_uni: u64,
+    initial_max_streams_bidi: u64,
+    initial_max_streams_uni: u64,
+    max_datagram_frame_size: u64,
+    handshake_timeout_ms: i64,
+}
+
+extern "C" fn kova_web_quic_endpoint_bind(host: *const u8, port: u16, is_server: i32, cfg: *const RawQuicConfig, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_quic_endpoint_local_port(ep: *mut u8) -> u16
+@no_suspend
+extern "C" fn kova_web_quic_endpoint_destroy(ep: *mut u8) -> void
+extern "C" fn kova_web_quic_endpoint_connect(ep: *mut u8, host: *const u8, port: u16, server_name: *const u8, timeout_ms: i64, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_quic_endpoint_accept(ep: *mut u8, timeout_ms: i64, out_err: *mut i32) -> *mut u8
+@no_suspend
+extern "C" fn kova_web_quic_conn_destroy(conn: *mut u8) -> void
+extern "C" fn kova_web_quic_conn_drive(conn: *mut u8, timeout_ms: i64) -> i32
+extern "C" fn kova_web_quic_conn_is_established(conn: *mut u8) -> i32
+extern "C" fn kova_web_quic_conn_is_closed(conn: *mut u8) -> i32
+extern "C" fn kova_web_quic_conn_alpn(conn: *mut u8, out: *mut u8, cap: usize) -> i64
+extern "C" fn kova_web_quic_conn_close(conn: *mut u8, app_err: u64, reason: *const u8) -> i32
+extern "C" fn kova_web_quic_open_bidi_stream(conn: *mut u8, out_err: *mut i32) -> i64
+extern "C" fn kova_web_quic_open_uni_stream(conn: *mut u8, out_err: *mut i32) -> i64
+extern "C" fn kova_web_quic_write_stream(conn: *mut u8, stream_id: i64, data: *const u8, len: usize, fin: i32, out_err: *mut i32) -> i64
+extern "C" fn kova_web_quic_read_stream(conn: *mut u8, stream_id: i64, timeout_ms: i64, out: *mut u8, cap: usize, out_fin: *mut i32, out_err: *mut i32) -> i64
+extern "C" fn kova_web_quic_poll_stream(conn: *mut u8, timeout_ms: i64, out_stream_id: *mut i64, out: *mut u8, cap: usize, out_len: *mut usize, out_fin: *mut i32) -> i32
+extern "C" fn kova_web_quic_reset_stream(conn: *mut u8, stream_id: i64, app_err: u64) -> i32
+extern "C" fn kova_web_quic_stop_sending(conn: *mut u8, stream_id: i64, app_err: u64) -> i32
+extern "C" fn kova_web_quic_max_datagram_size(conn: *mut u8) -> i64
+extern "C" fn kova_web_quic_send_datagram(conn: *mut u8, data: *const u8, len: usize) -> i32
+extern "C" fn kova_web_quic_recv_datagram(conn: *mut u8, timeout_ms: i64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32
+
+/// Idiomatic QUIC transport error enum.
+pub enum QuicErr {
+    InvalidConfig,
+    HandshakeFailed,
+    TlsFailed,
+    Protocol(u64),
+    ConnectionClosed(u64),
+    StreamReset(i64, u64),
+    StreamLimit,
+    DatagramTooLarge,
+    DatagramUnsupported,
+    IoFailed,
+    TimedOut,
+    Canceled,
+    WouldBlock,
+    Closed,
+    OutOfMemory,
+    Internal(String),
+}
+
+fn map_quic_err(code: i32) -> QuicErr {
+    if code == ABI_ERR_INVALID { return QuicErr.InvalidConfig }
+    if code == ABI_ERR_IO { return QuicErr.IoFailed }
+    if code == ABI_ERR_TLS { return QuicErr.TlsFailed }
+    if code == ABI_ERR_PROTOCOL { return QuicErr.Protocol(1) }
+    if code == ABI_ERR_STREAM_RESET { return QuicErr.StreamReset(0, 0) }
+    if code == ABI_ERR_TIMED_OUT { return QuicErr.TimedOut }
+    if code == ABI_ERR_CANCELED { return QuicErr.Canceled }
+    if code == ABI_ERR_CLOSED { return QuicErr.Closed }
+    if code == ABI_ERR_WOULD_BLOCK { return QuicErr.WouldBlock }
+    if code == ABI_ERR_OUT_OF_MEMORY { return QuicErr.OutOfMemory }
+    if code == ABI_ERR_HANDSHAKE { return QuicErr.HandshakeFailed }
+    if code == ABI_ERR_STREAM_LIMIT { return QuicErr.StreamLimit }
+    if code == ABI_ERR_DATAGRAM_TOO_LARGE { return QuicErr.DatagramTooLarge }
+    if code == ABI_ERR_DATAGRAM_UNSUPP { return QuicErr.DatagramUnsupported }
+    return QuicErr.Internal("quic transport error")
+}
+
+/// Strongly-typed QUIC stream identifier (RFC 9000 Section 2.1).
+pub struct QuicStreamId {
+    raw_id: i64,
+}
+
+impl QuicStreamId {
+    pub fn from_raw(id: i64) -> QuicStreamId {
+        return QuicStreamId { raw_id: id }
+    }
+
+    pub fn raw(self) -> i64 {
+        return self.raw_id
+    }
+
+    pub fn is_bidi(self) -> bool {
+        return (self.raw_id & 2) == 0
+    }
+
+    pub fn is_uni(self) -> bool {
+        return (self.raw_id & 2) != 0
+    }
+
+    pub fn is_client_initiated(self) -> bool {
+        return (self.raw_id & 1) == 0
+    }
+
+    pub fn is_server_initiated(self) -> bool {
+        return (self.raw_id & 1) != 0
+    }
+}
+
+/// Configuration for QUIC endpoints and connections.
+pub struct QuicConfig {
+    pub alpn: String,
+    pub cert_file: String,
+    pub key_file: String,
+    pub ca_file: String,
+    pub insecure_skip_verify: bool,
+    pub enable_datagrams: bool,
+    pub max_idle_timeout_ms: u64,
+    pub initial_max_data: u64,
+    pub initial_max_stream_data_bidi: u64,
+    pub initial_max_stream_data_uni: u64,
+    pub initial_max_streams_bidi: u64,
+    pub initial_max_streams_uni: u64,
+    pub max_datagram_frame_size: u64,
+    pub handshake_timeout_ms: i64,
+}
+
+impl QuicConfig {
+    pub fn default() -> QuicConfig {
+        return QuicConfig {
+            alpn: "h3",
+            cert_file: "",
+            key_file: "",
+            ca_file: "",
+            insecure_skip_verify: false,
+            enable_datagrams: true,
+            max_idle_timeout_ms: 30000,
+            initial_max_data: 4194304,
+            initial_max_stream_data_bidi: 1048576,
+            initial_max_stream_data_uni: 262144,
+            initial_max_streams_bidi: 128,
+            initial_max_streams_uni: 16,
+            max_datagram_frame_size: 1200,
+            handshake_timeout_ms: 5000,
+        }
+    }
+
+    pub fn with_alpn(mut self, alpn: String) -> QuicConfig {
+        self.alpn = alpn
+        return self
+    }
+
+    pub fn with_cert_key(mut self, cert_file: String, key_file: String) -> QuicConfig {
+        self.cert_file = cert_file
+        self.key_file = key_file
+        return self
+    }
+
+    pub fn with_ca(mut self, ca_file: String) -> QuicConfig {
+        self.ca_file = ca_file
+        return self
+    }
+
+    pub fn with_insecure_skip_verify(mut self, skip: bool) -> QuicConfig {
+        self.insecure_skip_verify = skip
+        return self
+    }
+
+    pub fn with_enable_datagrams(mut self, enabled: bool) -> QuicConfig {
+        self.enable_datagrams = enabled
+        return self
+    }
+
+    pub fn with_max_idle_timeout_ms(mut self, ms: u64) -> QuicConfig {
+        self.max_idle_timeout_ms = ms
+        return self
+    }
+
+    pub fn with_initial_max_data(mut self, bytes: u64) -> QuicConfig {
+        self.initial_max_data = bytes
+        return self
+    }
+
+    pub fn with_initial_max_stream_data_bidi(mut self, bytes: u64) -> QuicConfig {
+        self.initial_max_stream_data_bidi = bytes
+        return self
+    }
+
+    pub fn with_initial_max_stream_data_uni(mut self, bytes: u64) -> QuicConfig {
+        self.initial_max_stream_data_uni = bytes
+        return self
+    }
+
+    pub fn with_initial_max_streams_bidi(mut self, count: u64) -> QuicConfig {
+        self.initial_max_streams_bidi = count
+        return self
+    }
+
+    pub fn with_initial_max_streams_uni(mut self, count: u64) -> QuicConfig {
+        self.initial_max_streams_uni = count
+        return self
+    }
+
+    pub fn with_max_datagram_frame_size(mut self, bytes: u64) -> QuicConfig {
+        self.max_datagram_frame_size = bytes
+        return self
+    }
+
+    pub fn with_handshake_timeout_ms(mut self, ms: i64) -> QuicConfig {
+        self.handshake_timeout_ms = ms
+        return self
+    }
+}
+
+/// A chunk of data read from a QUIC stream.
+@unique
+pub struct QuicStreamChunk {
+    pub stream_id: QuicStreamId,
+    pub data: Bytes,
+    pub fin: bool,
+}
+
+impl Drop for QuicStreamChunk {
+    fn drop(move self) -> void {
+        let QuicStreamChunk { stream_id: _, data: _, fin: _ } = move self
+    }
+}
+
+impl QuicStreamChunk {
+    pub fn data_str(self) -> String {
+        return bytes_slice_to_string(self.data.as_slice())
+    }
+
+    pub fn data_slice(self) -> []u8 {
+        return self.data.as_slice()
+    }
+}
+
+fn q_ptr(raw: i64) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](raw)) }
+}
+
+/// Move-only RAII QUIC UDP endpoint (server or client).
+@unique
+pub struct QuicEndpoint {
+    raw: i64,
+}
+
+impl Drop for QuicEndpoint {
+    fn drop(move self) -> void {
+        if self.raw != 0 {
+            unsafe { kova_web_quic_endpoint_destroy(q_ptr(self.raw)) }
+        }
+    }
+}
+
+impl QuicEndpoint {
+    /// Binds a QUIC server endpoint on `(host, port)`.
+    pub fn bind_server(host: String, port: u16, config: QuicConfig) -> Result[QuicEndpoint, QuicErr] {
+        return QuicEndpoint.bind_impl(host, port, true, config)
+    }
+
+    /// Binds a QUIC client endpoint on `(host, port)` (pass `0` for an ephemeral local port).
+    pub fn bind_client(host: String, port: u16, config: QuicConfig) -> Result[QuicEndpoint, QuicErr] {
+        return QuicEndpoint.bind_impl(host, port, false, config)
+    }
+
+    fn cstr_or_invalid(text: String) -> Result[Bytes, QuicErr] {
+        if let Some(move buf) = try_to_cstr(text) {
+            return Ok(move buf)
+        }
+        return Err(QuicErr.InvalidConfig)
+    }
+
+    fn bind_impl(host: String, port: u16, is_server: bool, config: QuicConfig) -> Result[QuicEndpoint, QuicErr] {
+        let host_b = QuicEndpoint.cstr_or_invalid(host)?
+        let alpn_b = QuicEndpoint.cstr_or_invalid(config.alpn)?
+        let cert_b = QuicEndpoint.cstr_or_invalid(config.cert_file)?
+        let key_b = QuicEndpoint.cstr_or_invalid(config.key_file)?
+        let ca_b = QuicEndpoint.cstr_or_invalid(config.ca_file)?
+
+        let raw_cfg = RawQuicConfig {
+            alpn: cstr_ptr(alpn_b),
+            cert_file: cstr_ptr(cert_b),
+            key_file: cstr_ptr(key_b),
+            ca_file: cstr_ptr(ca_b),
+            insecure_skip_verify: if config.insecure_skip_verify { 1 } else { 0 },
+            enable_datagrams: if config.enable_datagrams { 1 } else { 0 },
+            max_idle_timeout_ms: config.max_idle_timeout_ms,
+            initial_max_data: config.initial_max_data,
+            initial_max_stream_data_bidi: config.initial_max_stream_data_bidi,
+            initial_max_stream_data_uni: config.initial_max_stream_data_uni,
+            initial_max_streams_bidi: config.initial_max_streams_bidi,
+            initial_max_streams_uni: config.initial_max_streams_uni,
+            max_datagram_frame_size: config.max_datagram_frame_size,
+            handshake_timeout_ms: config.handshake_timeout_ms,
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe {
+            kova_web_quic_endpoint_bind(
+                cstr_ptr(host_b),
+                port,
+                if is_server { 1 } else { 0 },
+                &raw_cfg,
+                err.as_mut_ptr(),
+            )
+        }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_quic_err(err.get()))
+        }
+        return Ok(QuicEndpoint { raw: addr })
+    }
+
+    pub fn local_port(self) -> u16 {
+        if self.raw == 0 { return 0 }
+        return unsafe { kova_web_quic_endpoint_local_port(q_ptr(self.raw)) }
+    }
+
+    /// Initiates a QUIC + TLS 1.3 handshake to `(host, port)` with SNI `server_name`.
+    pub fn connect(
+        mut self,
+        host: String,
+        port: u16,
+        server_name: String,
+        timeout_ms: i64,
+    ) -> Result[QuicConn, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let host_b = QuicEndpoint.cstr_or_invalid(host)?
+        let sni_b = QuicEndpoint.cstr_or_invalid(server_name)?
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe {
+            kova_web_quic_endpoint_connect(
+                q_ptr(self.raw),
+                cstr_ptr(host_b),
+                port,
+                cstr_ptr(sni_b),
+                timeout_ms,
+                err.as_mut_ptr(),
+            )
+        }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_quic_err(err.get()))
+        }
+        return Ok(QuicConn { raw: addr })
+    }
+
+    /// Accepts an established incoming QUIC connection on a server endpoint.
+    pub fn accept(mut self, timeout_ms: i64) -> Result[QuicConn, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe { kova_web_quic_endpoint_accept(q_ptr(self.raw), timeout_ms, err.as_mut_ptr()) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_quic_err(err.get()))
+        }
+        return Ok(QuicConn { raw: addr })
+    }
+
+    pub fn close(move self) -> void {}
+}
+
+/// Move-only RAII QUIC connection supporting multiplexed streams and datagrams.
+@unique
+pub struct QuicConn {
+    raw: i64,
+}
+
+impl Drop for QuicConn {
+    fn drop(move self) -> void {
+        if self.raw != 0 {
+            unsafe { kova_web_quic_conn_destroy(q_ptr(self.raw)) }
+        }
+    }
+}
+
+impl QuicConn {
+    pub fn drive(mut self, timeout_ms: i64) -> Result[void, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let rc = unsafe { kova_web_quic_conn_drive(q_ptr(self.raw), timeout_ms) }
+        if rc != ABI_OK { return Err(map_quic_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn is_established(self) -> bool {
+        if self.raw == 0 { return false }
+        return unsafe { kova_web_quic_conn_is_established(q_ptr(self.raw)) } != 0
+    }
+
+    pub fn is_closed(self) -> bool {
+        if self.raw == 0 { return true }
+        return unsafe { kova_web_quic_conn_is_closed(q_ptr(self.raw)) } != 0
+    }
+
+    pub fn alpn(self) -> String {
+        if self.raw == 0 { return "" }
+        let mut buf = Bytes.try_with_capacity(64) catch { return "" }
+        buf.set_len(64)
+        let n = unsafe { kova_web_quic_conn_alpn(q_ptr(self.raw), buf.as_mut_ptr(), 64) }
+        if n <= 0 { return "" }
+        buf.set_len(n)
+        return buf.to_str() catch { "" }
+    }
+
+    pub fn open_bidi_stream(mut self) -> Result[QuicStreamId, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let mut err = OutPtr[i32].new(0)
+        let sid = unsafe { kova_web_quic_open_bidi_stream(q_ptr(self.raw), err.as_mut_ptr()) }
+        if sid < 0 || err.get() != ABI_OK {
+            return Err(map_quic_err(err.get()))
+        }
+        return Ok(QuicStreamId.from_raw(sid))
+    }
+
+    pub fn open_uni_stream(mut self) -> Result[QuicStreamId, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let mut err = OutPtr[i32].new(0)
+        let sid = unsafe { kova_web_quic_open_uni_stream(q_ptr(self.raw), err.as_mut_ptr()) }
+        if sid < 0 || err.get() != ABI_OK {
+            return Err(map_quic_err(err.get()))
+        }
+        return Ok(QuicStreamId.from_raw(sid))
+    }
+
+    pub fn write_stream(mut self, id: QuicStreamId, data: []u8, fin: bool) -> Result[i64, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let mut err = OutPtr[i32].new(0)
+        let n = unsafe {
+            kova_web_quic_write_stream(
+                q_ptr(self.raw),
+                id.raw(),
+                slice_ptr(data),
+                builtin.lossy_to[usize](data.len()),
+                if fin { 1 } else { 0 },
+                err.as_mut_ptr(),
+            )
+        }
+        if n < 0 || err.get() != ABI_OK {
+            return Err(map_quic_err(err.get()))
+        }
+        return Ok(n)
+    }
+
+    pub fn read_stream(
+        mut self,
+        id: QuicStreamId,
+        max_bytes: i64,
+        timeout_ms: i64,
+    ) -> Result[QuicStreamChunk, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let cap = if max_bytes > 0 { max_bytes } else { 16384 }
+        let mut buf = Bytes.try_with_capacity(cap) catch { return Err(QuicErr.OutOfMemory) }
+        buf.set_len(cap)
+        let mut fin = OutPtr[i32].new(0)
+        let mut err = OutPtr[i32].new(0)
+        let n = unsafe {
+            kova_web_quic_read_stream(
+                q_ptr(self.raw),
+                id.raw(),
+                timeout_ms,
+                buf.as_mut_ptr(),
+                builtin.lossy_to[usize](cap),
+                fin.as_mut_ptr(),
+                err.as_mut_ptr(),
+            )
+        }
+        if n < 0 || err.get() != ABI_OK {
+            return Err(map_quic_err(err.get()))
+        }
+        buf.set_len(n)
+        return Ok(QuicStreamChunk {
+            stream_id: id,
+            data: move buf,
+            fin: fin.get() != 0,
+        })
+    }
+
+    /// Waits for data or FIN on any stream of this QUIC connection.
+    pub fn poll_stream(mut self, max_bytes: i64, timeout_ms: i64) -> Result[QuicStreamChunk, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let cap = if max_bytes > 0 { max_bytes } else { 16384 }
+        let mut buf = Bytes.try_with_capacity(cap) catch { return Err(QuicErr.OutOfMemory) }
+        buf.set_len(cap)
+        let mut sid = OutPtr[i64].new(-1)
+        let mut out_len = OutPtr[usize].new(0)
+        let mut fin = OutPtr[i32].new(0)
+        let rc = unsafe {
+            kova_web_quic_poll_stream(
+                q_ptr(self.raw),
+                timeout_ms,
+                sid.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                builtin.lossy_to[usize](cap),
+                out_len.as_mut_ptr(),
+                fin.as_mut_ptr(),
+            )
+        }
+        if rc != ABI_OK {
+            return Err(map_quic_err(rc))
+        }
+        buf.set_len(builtin.lossy_to[i64](out_len.get()))
+        return Ok(QuicStreamChunk {
+            stream_id: QuicStreamId.from_raw(sid.get()),
+            data: move buf,
+            fin: fin.get() != 0,
+        })
+    }
+
+    pub fn reset_stream(mut self, id: QuicStreamId, app_err: u64) -> Result[void, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let rc = unsafe { kova_web_quic_reset_stream(q_ptr(self.raw), id.raw(), app_err) }
+        if rc != ABI_OK { return Err(map_quic_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn stop_sending(mut self, id: QuicStreamId, app_err: u64) -> Result[void, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let rc = unsafe { kova_web_quic_stop_sending(q_ptr(self.raw), id.raw(), app_err) }
+        if rc != ABI_OK { return Err(map_quic_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn max_datagram_size(self) -> i64 {
+        if self.raw == 0 { return 0 }
+        return unsafe { kova_web_quic_max_datagram_size(q_ptr(self.raw)) }
+    }
+
+    pub fn send_datagram(mut self, data: []u8) -> Result[void, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let rc = unsafe {
+            kova_web_quic_send_datagram(
+                q_ptr(self.raw),
+                slice_ptr(data),
+                builtin.lossy_to[usize](data.len()),
+            )
+        }
+        if rc != ABI_OK { return Err(map_quic_err(rc)) }
+        return Ok(void)
+    }
+
+    fn recv_datagram_once(mut self, timeout_ms: i64, cap: i64) -> (i32, i64, Bytes) {
+        let mut out_len = OutPtr[usize].new(0)
+        let mut buf = Bytes.try_with_capacity(cap) catch {
+            return (ABI_ERR_OUT_OF_MEMORY, 0, Bytes.new())
+        }
+        buf.set_len(cap)
+        let rc = unsafe {
+            kova_web_quic_recv_datagram(
+                q_ptr(self.raw),
+                timeout_ms,
+                buf.as_mut_ptr(),
+                builtin.lossy_to[usize](cap),
+                out_len.as_mut_ptr(),
+            )
+        }
+        let needed = builtin.lossy_to[i64](out_len.get())
+        if rc == ABI_OK {
+            buf.set_len(needed)
+        } else {
+            buf.set_len(0)
+        }
+        return (rc, needed, move buf)
+    }
+
+    pub fn recv_datagram(mut self, timeout_ms: i64) -> Result[Bytes, QuicErr] {
+        if self.raw == 0 { return Err(QuicErr.Closed) }
+        let mut cap: i64 = 2048
+        let mut attempts: i64 = 0
+        while attempts < 4 {
+            let (rc, needed, move buf) = self.recv_datagram_once(timeout_ms, cap)
+            if rc == ABI_OK {
+                return Ok(move buf)
+            }
+            if rc == ABI_ERR_BUFFER_TOO_SMALL {
+                if needed <= cap || needed > 65536 {
+                    return Err(QuicErr.DatagramTooLarge)
+                }
+                cap = needed
+                attempts += 1
+                continue
+            }
+            return Err(map_quic_err(rc))
+        }
+        return Err(QuicErr.DatagramTooLarge)
+    }
+
+    pub fn close_with(mut self, app_err: u64, reason: String) -> Result[void, QuicErr] {
+        if self.raw == 0 { return Ok(void) }
+        let reason_b = QuicEndpoint.cstr_or_invalid(reason)?
+        let rc = unsafe { kova_web_quic_conn_close(q_ptr(self.raw), app_err, cstr_ptr(reason_b)) }
+        if rc != ABI_OK { return Err(map_quic_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn close(move self) -> void {}
+}

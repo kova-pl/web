@@ -1,0 +1,911 @@
+//! Backend-agnostic HTTP/3 transport layer (`web.transport.h3`).
+//!
+//! Provides RAII `@unique` `H3Client` and `H3Server` handles with QPACK header
+//! compression, multiplexed request/response framing over QUIC, `web.Router`
+//! integration, and `Alt-Svc` discovery middleware.
+
+package web.transport.h3
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.ffi.{OutPtr}
+import std.fmt.{fmt_i64}
+import std.http.types.{HttpRequest}
+import std.text.{byte_len, byte_slice, find_byte_offset, trim}
+import web.{Ctx, Middleware, Response, Router, RouteParams}
+import web.transport.codec.{
+    append_header_pair, ascii_lower, bytes_slice_to_string, clone_bytes, cstr_ptr,
+    is_forbidden_h2_h3_header, parse_status_u16, read_u32_le, same_ascii_ci,
+    slice_ptr, split_path_query, try_to_cstr,
+}
+import web.transport.quic.{QuicConfig}
+
+const ABI_OK: i32 = 0
+const ABI_ERR_INVALID: i32 = -1
+const ABI_ERR_IO: i32 = -2
+const ABI_ERR_TLS: i32 = -3
+const ABI_ERR_PROTOCOL: i32 = -4
+const ABI_ERR_HEADER_TOO_LARGE: i32 = -9
+const ABI_ERR_TIMED_OUT: i32 = -11
+const ABI_ERR_CANCELED: i32 = -12
+const ABI_ERR_CLOSED: i32 = -13
+const ABI_ERR_WOULD_BLOCK: i32 = -14
+const ABI_ERR_OUT_OF_MEMORY: i32 = -15
+const ABI_ERR_HANDSHAKE: i32 = -16
+const ABI_ERR_STREAM_LIMIT: i32 = -17
+const ABI_ERR_QPACK: i32 = -20
+const ABI_ERR_BUFFER_TOO_SMALL: i32 = -21
+
+@repr(.c)
+struct RawH3QuicConfig {
+    alpn: *const u8,
+    cert_file: *const u8,
+    key_file: *const u8,
+    ca_file: *const u8,
+    insecure_skip_verify: i32,
+    enable_datagrams: i32,
+    max_idle_timeout_ms: u64,
+    initial_max_data: u64,
+    initial_max_stream_data_bidi: u64,
+    initial_max_stream_data_uni: u64,
+    initial_max_streams_bidi: u64,
+    initial_max_streams_uni: u64,
+    max_datagram_frame_size: u64,
+    handshake_timeout_ms: i64,
+}
+
+@repr(.c)
+struct RawH3Config {
+    quic: RawH3QuicConfig,
+    qpack_max_dtable_capacity: u64,
+    qpack_blocked_streams: u64,
+    max_field_section_size: u64,
+    request_timeout_ms: i64,
+}
+
+extern "C" fn kova_web_h3_client_connect(host: *const u8, port: u16, server_name: *const u8, cfg: *const RawH3Config, out_err: *mut i32) -> *mut u8
+@no_suspend
+extern "C" fn kova_web_h3_client_destroy(client: *mut u8) -> void
+extern "C" fn kova_web_h3_client_submit_request(client: *mut u8, hdr_block: *const u8, hdr_len: usize, body: *const u8, body_len: usize, out_err: *mut i32) -> i64
+extern "C" fn kova_web_h3_client_poll_response(client: *mut u8, target_stream_id: i64, timeout_ms: i64, out_stream_id: *mut i64, hdr_out: *mut u8, hdr_cap: usize, hdr_len: *mut usize, body_out: *mut u8, body_cap: usize, body_len: *mut usize) -> i32
+extern "C" fn kova_web_h3_client_cancel_stream(client: *mut u8, stream_id: i64, app_err: u64) -> i32
+extern "C" fn kova_web_h3_client_shutdown(client: *mut u8) -> i32
+extern "C" fn kova_web_h3_server_bind(host: *const u8, port: u16, cfg: *const RawH3Config, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_h3_server_local_port(server: *mut u8) -> u16
+@no_suspend
+extern "C" fn kova_web_h3_server_destroy(server: *mut u8) -> void
+extern "C" fn kova_web_h3_server_poll_request(server: *mut u8, timeout_ms: i64, out_conn_id: *mut u64, out_stream_id: *mut i64, hdr_out: *mut u8, hdr_cap: usize, hdr_len: *mut usize, body_out: *mut u8, body_cap: usize, body_len: *mut usize) -> i32
+extern "C" fn kova_web_h3_server_send_response(server: *mut u8, conn_id: u64, stream_id: i64, hdr_block: *const u8, hdr_len: usize, body: *const u8, body_len: usize) -> i32
+extern "C" fn kova_web_h3_server_drive(server: *mut u8, timeout_ms: i64) -> i32
+extern "C" fn kova_web_h3_server_goaway(server: *mut u8, conn_id: u64) -> i32
+
+/// Idiomatic HTTP/3 transport error enum.
+pub enum H3Err {
+    InvalidConfig,
+    Protocol(u64),
+    QpackError,
+    StreamError(i64, u64),
+    StreamLimit,
+    HandshakeFailed,
+    TlsFailed,
+    HeaderTooLarge,
+    IoFailed,
+    TimedOut,
+    Canceled,
+    Closed,
+    WouldBlock,
+    OutOfMemory,
+    Internal(String),
+}
+
+fn map_h3_err(code: i32) -> H3Err {
+    if code == ABI_ERR_INVALID { return H3Err.InvalidConfig }
+    if code == ABI_ERR_IO { return H3Err.IoFailed }
+    if code == ABI_ERR_TLS { return H3Err.TlsFailed }
+    if code == ABI_ERR_PROTOCOL { return H3Err.Protocol(1) }
+    if code == ABI_ERR_HEADER_TOO_LARGE { return H3Err.HeaderTooLarge }
+    if code == ABI_ERR_TIMED_OUT { return H3Err.TimedOut }
+    if code == ABI_ERR_CANCELED { return H3Err.Canceled }
+    if code == ABI_ERR_CLOSED { return H3Err.Closed }
+    if code == ABI_ERR_WOULD_BLOCK { return H3Err.WouldBlock }
+    if code == ABI_ERR_OUT_OF_MEMORY { return H3Err.OutOfMemory }
+    if code == ABI_ERR_HANDSHAKE { return H3Err.HandshakeFailed }
+    if code == ABI_ERR_STREAM_LIMIT { return H3Err.StreamLimit }
+    if code == ABI_ERR_QPACK { return H3Err.QpackError }
+    return H3Err.Internal("http3 transport error")
+}
+
+/// Structured HTTP/3 header field.
+pub struct H3Header {
+    pub name: String,
+    pub value: String,
+}
+
+impl H3Header {
+    pub fn new(name: String, value: String) -> H3Header {
+        return H3Header { name: ascii_lower(name), value: value }
+    }
+}
+
+/// Configuration for HTTP/3 clients and servers (QPACK + underlying QUIC).
+pub struct H3Config {
+    pub quic: QuicConfig,
+    pub qpack_max_dtable_capacity: u64,
+    pub qpack_blocked_streams: u64,
+    pub max_field_section_size: u64,
+    pub request_timeout_ms: i64,
+}
+
+impl H3Config {
+    pub fn default() -> H3Config {
+        return H3Config {
+            quic: QuicConfig.default().with_alpn("h3"),
+            qpack_max_dtable_capacity: 4096,
+            qpack_blocked_streams: 100,
+            max_field_section_size: 65536,
+            request_timeout_ms: 15000,
+        }
+    }
+
+    pub fn with_quic(mut self, quic: QuicConfig) -> H3Config {
+        self.quic = quic
+        return self
+    }
+
+    pub fn with_cert_key(mut self, cert_file: String, key_file: String) -> H3Config {
+        self.quic = self.quic.with_cert_key(cert_file, key_file)
+        return self
+    }
+
+    pub fn with_ca(mut self, ca_file: String) -> H3Config {
+        self.quic = self.quic.with_ca(ca_file)
+        return self
+    }
+
+    pub fn with_insecure_skip_verify(mut self, skip: bool) -> H3Config {
+        self.quic = self.quic.with_insecure_skip_verify(skip)
+        return self
+    }
+
+    pub fn with_qpack_max_dtable_capacity(mut self, bytes: u64) -> H3Config {
+        self.qpack_max_dtable_capacity = bytes
+        return self
+    }
+
+    pub fn with_qpack_blocked_streams(mut self, count: u64) -> H3Config {
+        self.qpack_blocked_streams = count
+        return self
+    }
+
+    pub fn with_max_field_section_size(mut self, bytes: u64) -> H3Config {
+        self.max_field_section_size = bytes
+        return self
+    }
+
+    pub fn with_request_timeout_ms(mut self, ms: i64) -> H3Config {
+        self.request_timeout_ms = ms
+        return self
+    }
+}
+
+/// Decoded HTTP/3 request message.
+@unique
+pub struct H3Request {
+    pub stream_id: i64,
+    pub method: String,
+    pub scheme: String,
+    pub authority: String,
+    pub path: String,
+    pub headers: Vec[H3Header],
+    pub body: Bytes,
+}
+
+impl Drop for H3Request {
+    fn drop(move self) -> void {
+        let H3Request {
+            stream_id: _, method: _, scheme: _, authority: _, path: _, headers: _, body: _,
+        } = move self
+    }
+}
+
+impl H3Request {
+    pub fn header(self, name: String) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.headers.len() {
+            let h = self.headers.index_get(i)
+            if same_ascii_ci(h.name, name) {
+                return Some(h.value)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn body_str(self) -> String {
+        return bytes_slice_to_string(self.body.as_slice())
+    }
+
+    pub fn body_slice(self) -> []u8 {
+        return self.body.as_slice()
+    }
+
+    /// Converts this HTTP/3 request into a `web.Ctx` for `Router` dispatch,
+    /// preserving exact byte length and non-UTF-8 status for `BodyLimit`.
+    pub fn to_ctx(self) -> Ctx {
+        let (clean_path, query) = split_path_query(self.path)
+        let mut has_host = false
+        let mut i: i64 = 0
+        while i < self.headers.len() {
+            let h = self.headers.index_get(i)
+            if same_ascii_ci(h.name, "host") {
+                has_host = true
+                break
+            }
+            i += 1
+        }
+        let mut hbuf = Bytes.try_with_capacity(256) catch { Bytes.new() }
+        if self.authority != "" && !has_host {
+            hbuf.append_str("host: ") catch {}
+            hbuf.append_str(self.authority) catch {}
+            hbuf.append_str("\r\n") catch {}
+        }
+        i = 0
+        while i < self.headers.len() {
+            let h = self.headers.index_get(i)
+            hbuf.append_str(h.name) catch {}
+            hbuf.append_str(": ") catch {}
+            hbuf.append_str(h.value) catch {}
+            hbuf.append_str("\r\n") catch {}
+            i += 1
+        }
+        let raw_headers = hbuf.to_str() catch { "" }
+        let body_copy = clone_bytes(self.body.as_slice())
+        let req = HttpRequest {
+            method: self.method,
+            path: clean_path,
+            query: query,
+            headers: raw_headers,
+            body: move body_copy,
+            peer: None,
+        }
+        return Ctx.from_request(move req, RouteParams.empty()).with_alpn("h3")
+    }
+}
+
+/// Incoming HTTP/3 request paired with its server connection identifier.
+@unique
+pub struct H3IncomingRequest {
+    pub conn_id: u64,
+    pub request: H3Request,
+}
+
+impl Drop for H3IncomingRequest {
+    fn drop(move self) -> void {
+        let H3IncomingRequest { conn_id: _, request: _ } = move self
+    }
+}
+
+/// Decoded HTTP/3 response message.
+@unique
+pub struct H3Response {
+    pub stream_id: i64,
+    pub status: u16,
+    pub headers: Vec[H3Header],
+    pub body: Bytes,
+}
+
+impl Drop for H3Response {
+    fn drop(move self) -> void {
+        let H3Response { stream_id: _, status: _, headers: _, body: _ } = move self
+    }
+}
+
+impl H3Response {
+    pub fn header(self, name: String) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.headers.len() {
+            let h = self.headers.index_get(i)
+            if same_ascii_ci(h.name, name) {
+                return Some(h.value)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn body_str(self) -> String {
+        return bytes_slice_to_string(self.body.as_slice())
+    }
+
+    pub fn body_slice(self) -> []u8 {
+        return self.body.as_slice()
+    }
+}
+
+fn h3_ptr(raw: i64) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](raw)) }
+}
+
+fn cstr_or_invalid(text: String) -> Result[Bytes, H3Err] {
+    if let Some(move buf) = try_to_cstr(text) {
+        return Ok(move buf)
+    }
+    return Err(H3Err.InvalidConfig)
+}
+
+fn decode_h3_headers(raw: []u8) -> Result[Vec[H3Header], H3Err] {
+    let mut out = Vec[H3Header].new()
+    let size = raw.len()
+    let mut pos: i64 = 0
+    while pos < size {
+        if size - pos < 4 { return Err(H3Err.QpackError) }
+        let nlen = builtin.to[i64](read_u32_le(raw, pos))
+        pos += 4
+        if nlen < 0 || size - pos < nlen { return Err(H3Err.QpackError) }
+        let name = bytes_slice_to_string(raw[pos..pos + nlen])
+        pos += nlen
+        if size - pos < 4 { return Err(H3Err.QpackError) }
+        let vlen = builtin.to[i64](read_u32_le(raw, pos))
+        pos += 4
+        if vlen < 0 || size - pos < vlen { return Err(H3Err.QpackError) }
+        let value = bytes_slice_to_string(raw[pos..pos + vlen])
+        pos += vlen
+        out.push(H3Header { name: name, value: value })
+    }
+    return Ok(move out)
+}
+
+fn encode_h3_req_headers(
+    method: String,
+    authority: String,
+    path: String,
+    headers: []H3Header,
+) -> Result[Bytes, H3Err] {
+    if method == "" || path == "" { return Err(H3Err.InvalidConfig) }
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(H3Err.OutOfMemory) }
+    if !append_header_pair(mut out, ":method", method) ||
+       !append_header_pair(mut out, ":scheme", "https") ||
+       !append_header_pair(mut out, ":authority", if authority != "" { authority } else { "localhost" }) ||
+       !append_header_pair(mut out, ":path", path) {
+        return Err(H3Err.OutOfMemory)
+    }
+    let mut i: i64 = 0
+    while i < headers.len() {
+        let h = headers[i]
+        let lname = ascii_lower(h.name)
+        if !is_forbidden_h2_h3_header(lname) {
+            if !append_header_pair(mut out, lname, h.value) {
+                return Err(H3Err.OutOfMemory)
+            }
+        }
+        i += 1
+    }
+    return Ok(move out)
+}
+
+fn encode_h3_resp_headers(status: u16, headers: []H3Header) -> Result[Bytes, H3Err] {
+    if status < 100 || status > 599 { return Err(H3Err.InvalidConfig) }
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(H3Err.OutOfMemory) }
+    if !append_header_pair(mut out, ":status", fmt_i64(builtin.to[i64](status))) {
+        return Err(H3Err.OutOfMemory)
+    }
+    let mut i: i64 = 0
+    while i < headers.len() {
+        let h = headers[i]
+        let lname = ascii_lower(h.name)
+        if !is_forbidden_h2_h3_header(lname) {
+            if !append_header_pair(mut out, lname, h.value) {
+                return Err(H3Err.OutOfMemory)
+            }
+        }
+        i += 1
+    }
+    return Ok(move out)
+}
+
+fn encode_h3_web_response_headers(resp: Response) -> Result[Bytes, H3Err] {
+    let status = if resp.status >= 100 && resp.status <= 599 { resp.status } else { 500 }
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(H3Err.OutOfMemory) }
+    if !append_header_pair(mut out, ":status", fmt_i64(builtin.to[i64](status))) {
+        return Err(H3Err.OutOfMemory)
+    }
+    if resp.content_type != "" && status != 204 && status != 304 {
+        if !append_header_pair(mut out, "content-type", resp.content_type) {
+            return Err(H3Err.OutOfMemory)
+        }
+    }
+    let size = byte_len(resp.headers)
+    let mut pos: i64 = 0
+    while pos < size {
+        let end = find_byte_offset(resp.headers, "\r\n", pos) ?? size
+        let Some(colon) = find_byte_offset(resp.headers, ":", pos) else { break }
+        if colon < end {
+            let name = ascii_lower(trim(byte_slice(resp.headers, pos, colon)))
+            let value = trim(byte_slice(resp.headers, colon + 1, end))
+            if !is_forbidden_h2_h3_header(name) {
+                if !append_header_pair(mut out, name, value) {
+                    return Err(H3Err.OutOfMemory)
+                }
+            }
+        }
+        pos = end + 2
+    }
+    return Ok(move out)
+}
+
+fn parse_h3_response(stream_id: i64, hdr_bytes: []u8, move body: Bytes) -> Result[H3Response, H3Err] {
+    let parsed = decode_h3_headers(hdr_bytes)?
+    let mut status: u16 = 0
+    let mut headers = Vec[H3Header].new()
+    let mut i: i64 = 0
+    while i < parsed.len() {
+        let h = parsed.index_get(i)
+        if h.name == ":status" {
+            status = parse_status_u16(h.value)
+        } else {
+            headers.push(h)
+        }
+        i += 1
+    }
+    return Ok(H3Response {
+        stream_id: stream_id,
+        status: status,
+        headers: move headers,
+        body: move body,
+    })
+}
+
+fn parse_h3_request(stream_id: i64, hdr_bytes: []u8, move body: Bytes) -> Result[H3Request, H3Err] {
+    let parsed = decode_h3_headers(hdr_bytes)?
+    let mut method = ""
+    let mut scheme = "https"
+    let mut authority = ""
+    let mut path = "/"
+    let mut headers = Vec[H3Header].new()
+    let mut i: i64 = 0
+    while i < parsed.len() {
+        let h = parsed.index_get(i)
+        if h.name == ":method" {
+            method = h.value
+        } else if h.name == ":scheme" {
+            scheme = h.value
+        } else if h.name == ":authority" {
+            authority = h.value
+        } else if h.name == ":path" {
+            path = h.value
+        } else {
+            headers.push(h)
+        }
+        i += 1
+    }
+    return Ok(H3Request {
+        stream_id: stream_id,
+        method: method,
+        scheme: scheme,
+        authority: authority,
+        path: path,
+        headers: move headers,
+        body: move body,
+    })
+}
+
+/// Move-only RAII HTTP/3 client supporting QPACK and multiplexed requests over QUIC.
+@unique
+pub struct H3Client {
+    raw: i64,
+    default_authority: String,
+}
+
+impl Drop for H3Client {
+    fn drop(move self) -> void {
+        if self.raw != 0 {
+            unsafe { kova_web_h3_client_destroy(h3_ptr(self.raw)) }
+        }
+    }
+}
+
+impl H3Client {
+    /// Connects an HTTP/3 client over UDP/QUIC to `(host, port)` with SNI `server_name`.
+    pub fn connect(
+        host: String,
+        port: u16,
+        server_name: String,
+        config: H3Config,
+    ) -> Result[H3Client, H3Err] {
+        let host_b = cstr_or_invalid(host)?
+        let sni_b = cstr_or_invalid(server_name)?
+        let alpn_b = cstr_or_invalid(config.quic.alpn)?
+        let cert_b = cstr_or_invalid(config.quic.cert_file)?
+        let key_b = cstr_or_invalid(config.quic.key_file)?
+        let ca_b = cstr_or_invalid(config.quic.ca_file)?
+
+        let raw_cfg = RawH3Config {
+            quic: RawH3QuicConfig {
+                alpn: cstr_ptr(alpn_b),
+                cert_file: cstr_ptr(cert_b),
+                key_file: cstr_ptr(key_b),
+                ca_file: cstr_ptr(ca_b),
+                insecure_skip_verify: if config.quic.insecure_skip_verify { 1 } else { 0 },
+                enable_datagrams: if config.quic.enable_datagrams { 1 } else { 0 },
+                max_idle_timeout_ms: config.quic.max_idle_timeout_ms,
+                initial_max_data: config.quic.initial_max_data,
+                initial_max_stream_data_bidi: config.quic.initial_max_stream_data_bidi,
+                initial_max_stream_data_uni: config.quic.initial_max_stream_data_uni,
+                initial_max_streams_bidi: config.quic.initial_max_streams_bidi,
+                initial_max_streams_uni: config.quic.initial_max_streams_uni,
+                max_datagram_frame_size: config.quic.max_datagram_frame_size,
+                handshake_timeout_ms: config.quic.handshake_timeout_ms,
+            },
+            qpack_max_dtable_capacity: config.qpack_max_dtable_capacity,
+            qpack_blocked_streams: config.qpack_blocked_streams,
+            max_field_section_size: config.max_field_section_size,
+            request_timeout_ms: config.request_timeout_ms,
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe {
+            kova_web_h3_client_connect(
+                cstr_ptr(host_b),
+                port,
+                cstr_ptr(sni_b),
+                &raw_cfg,
+                err.as_mut_ptr(),
+            )
+        }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h3_err(err.get()))
+        }
+        let auth = if server_name != "" { server_name } else { host }
+        return Ok(H3Client { raw: addr, default_authority: auth })
+    }
+
+    pub fn submit_request(
+        mut self,
+        method: String,
+        path: String,
+        headers: []H3Header,
+        body: []u8,
+    ) -> Result[i64, H3Err] {
+        return self.submit_request_with_authority(method, self.default_authority, path, headers, body)
+    }
+
+    pub fn submit_request_with_authority(
+        mut self,
+        method: String,
+        authority: String,
+        path: String,
+        headers: []H3Header,
+        body: []u8,
+    ) -> Result[i64, H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let hdr_block = encode_h3_req_headers(method, authority, path, headers)?
+        let mut err = OutPtr[i32].new(0)
+        let sid = unsafe {
+            kova_web_h3_client_submit_request(
+                h3_ptr(self.raw),
+                hdr_block.as_slice().as_ptr(),
+                builtin.lossy_to[usize](hdr_block.len()),
+                slice_ptr(body),
+                builtin.lossy_to[usize](body.len()),
+                err.as_mut_ptr(),
+            )
+        }
+        if sid < 0 || err.get() != ABI_OK {
+            return Err(map_h3_err(err.get()))
+        }
+        return Ok(sid)
+    }
+
+    fn recv_response_once(mut self, target_stream_id: i64, timeout_ms: i64, hcap: i64, bcap: i64) -> (i32, i64, i64, i64, Bytes, Bytes) {
+        let mut hbuf = Bytes.try_with_capacity(hcap) catch {
+            return (ABI_ERR_OUT_OF_MEMORY, -1, 0, 0, Bytes.new(), Bytes.new())
+        }
+        let mut bbuf = Bytes.try_with_capacity(bcap) catch {
+            return (ABI_ERR_OUT_OF_MEMORY, -1, 0, 0, Bytes.new(), Bytes.new())
+        }
+        hbuf.set_len(hcap)
+        bbuf.set_len(bcap)
+        let mut out_sid = OutPtr[i64].new(-1)
+        let mut hlen = OutPtr[usize].new(0)
+        let mut blen = OutPtr[usize].new(0)
+        let rc = unsafe {
+            kova_web_h3_client_poll_response(
+                h3_ptr(self.raw),
+                target_stream_id,
+                timeout_ms,
+                out_sid.as_mut_ptr(),
+                hbuf.as_mut_ptr(),
+                builtin.lossy_to[usize](hcap),
+                hlen.as_mut_ptr(),
+                bbuf.as_mut_ptr(),
+                builtin.lossy_to[usize](bcap),
+                blen.as_mut_ptr(),
+            )
+        }
+        let nh = builtin.lossy_to[i64](hlen.get())
+        let nb = builtin.lossy_to[i64](blen.get())
+        if rc == ABI_OK {
+            hbuf.set_len(nh)
+            bbuf.set_len(nb)
+        } else {
+            hbuf.set_len(0)
+            bbuf.set_len(0)
+        }
+        return (rc, out_sid.get(), nh, nb, move hbuf, move bbuf)
+    }
+
+    /// Waits for the completed response on `target_stream_id` (pass `-1` for any stream).
+    pub fn recv_response(mut self, target_stream_id: i64, timeout_ms: i64) -> Result[H3Response, H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let mut hcap: i64 = 8192
+        let mut bcap: i64 = 16384
+        let mut attempts: i64 = 0
+        while attempts < 8 {
+            let (rc, sid, nh, nb, move hbuf, move bbuf) =
+                self.recv_response_once(target_stream_id, timeout_ms, hcap, bcap)
+            if rc == ABI_OK {
+                return parse_h3_response(sid, hbuf.as_slice(), move bbuf)
+            }
+            if rc == ABI_ERR_BUFFER_TOO_SMALL {
+                if nh > hcap { hcap = nh }
+                if nb > bcap { bcap = nb }
+                if hcap > 16777216 || bcap > 67108864 {
+                    return Err(H3Err.HeaderTooLarge)
+                }
+                attempts += 1
+                continue
+            }
+            return Err(map_h3_err(rc))
+        }
+        return Err(H3Err.HeaderTooLarge)
+    }
+
+    /// Submits a request and waits for its complete HTTP/3 response.
+    pub fn request(
+        mut self,
+        method: String,
+        path: String,
+        headers: []H3Header,
+        body: []u8,
+        timeout_ms: i64,
+    ) -> Result[H3Response, H3Err] {
+        let sid = self.submit_request(method, path, headers, body)?
+        return self.recv_response(sid, timeout_ms)
+    }
+
+    pub fn cancel_stream(mut self, stream_id: i64, app_err: u64) -> Result[void, H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let rc = unsafe { kova_web_h3_client_cancel_stream(h3_ptr(self.raw), stream_id, app_err) }
+        if rc != ABI_OK { return Err(map_h3_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn shutdown(mut self) -> Result[void, H3Err] {
+        if self.raw == 0 { return Ok(void) }
+        let rc = unsafe { kova_web_h3_client_shutdown(h3_ptr(self.raw)) }
+        if rc != ABI_OK { return Err(map_h3_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn close(move self) -> void {}
+}
+
+/// Move-only RAII HTTP/3 server accepting multiplexed QUIC connections on UDP.
+@unique
+pub struct H3Server {
+    raw: i64,
+}
+
+impl Drop for H3Server {
+    fn drop(move self) -> void {
+        if self.raw != 0 {
+            unsafe { kova_web_h3_server_destroy(h3_ptr(self.raw)) }
+        }
+    }
+}
+
+impl H3Server {
+    /// Binds an HTTP/3 server on UDP `(host, port)`.
+    pub fn bind(host: String, port: u16, config: H3Config) -> Result[H3Server, H3Err] {
+        let host_b = cstr_or_invalid(host)?
+        let alpn_b = cstr_or_invalid(config.quic.alpn)?
+        let cert_b = cstr_or_invalid(config.quic.cert_file)?
+        let key_b = cstr_or_invalid(config.quic.key_file)?
+        let ca_b = cstr_or_invalid(config.quic.ca_file)?
+
+        let raw_cfg = RawH3Config {
+            quic: RawH3QuicConfig {
+                alpn: cstr_ptr(alpn_b),
+                cert_file: cstr_ptr(cert_b),
+                key_file: cstr_ptr(key_b),
+                ca_file: cstr_ptr(ca_b),
+                insecure_skip_verify: if config.quic.insecure_skip_verify { 1 } else { 0 },
+                enable_datagrams: if config.quic.enable_datagrams { 1 } else { 0 },
+                max_idle_timeout_ms: config.quic.max_idle_timeout_ms,
+                initial_max_data: config.quic.initial_max_data,
+                initial_max_stream_data_bidi: config.quic.initial_max_stream_data_bidi,
+                initial_max_stream_data_uni: config.quic.initial_max_stream_data_uni,
+                initial_max_streams_bidi: config.quic.initial_max_streams_bidi,
+                initial_max_streams_uni: config.quic.initial_max_streams_uni,
+                max_datagram_frame_size: config.quic.max_datagram_frame_size,
+                handshake_timeout_ms: config.quic.handshake_timeout_ms,
+            },
+            qpack_max_dtable_capacity: config.qpack_max_dtable_capacity,
+            qpack_blocked_streams: config.qpack_blocked_streams,
+            max_field_section_size: config.max_field_section_size,
+            request_timeout_ms: config.request_timeout_ms,
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe { kova_web_h3_server_bind(cstr_ptr(host_b), port, &raw_cfg, err.as_mut_ptr()) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h3_err(err.get()))
+        }
+        return Ok(H3Server { raw: addr })
+    }
+
+    pub fn local_port(self) -> u16 {
+        if self.raw == 0 { return 0 }
+        return unsafe { kova_web_h3_server_local_port(h3_ptr(self.raw)) }
+    }
+
+    fn poll_request_once(mut self, timeout_ms: i64, hcap: i64, bcap: i64) -> (i32, u64, i64, i64, i64, Bytes, Bytes) {
+        let mut hbuf = Bytes.try_with_capacity(hcap) catch {
+            return (ABI_ERR_OUT_OF_MEMORY, 0, -1, 0, 0, Bytes.new(), Bytes.new())
+        }
+        let mut bbuf = Bytes.try_with_capacity(bcap) catch {
+            return (ABI_ERR_OUT_OF_MEMORY, 0, -1, 0, 0, Bytes.new(), Bytes.new())
+        }
+        hbuf.set_len(hcap)
+        bbuf.set_len(bcap)
+        let mut cid = OutPtr[u64].new(0)
+        let mut sid = OutPtr[i64].new(-1)
+        let mut hlen = OutPtr[usize].new(0)
+        let mut blen = OutPtr[usize].new(0)
+        let rc = unsafe {
+            kova_web_h3_server_poll_request(
+                h3_ptr(self.raw),
+                timeout_ms,
+                cid.as_mut_ptr(),
+                sid.as_mut_ptr(),
+                hbuf.as_mut_ptr(),
+                builtin.lossy_to[usize](hcap),
+                hlen.as_mut_ptr(),
+                bbuf.as_mut_ptr(),
+                builtin.lossy_to[usize](bcap),
+                blen.as_mut_ptr(),
+            )
+        }
+        let nh = builtin.lossy_to[i64](hlen.get())
+        let nb = builtin.lossy_to[i64](blen.get())
+        if rc == ABI_OK {
+            hbuf.set_len(nh)
+            bbuf.set_len(nb)
+        } else {
+            hbuf.set_len(0)
+            bbuf.set_len(0)
+        }
+        return (rc, cid.get(), sid.get(), nh, nb, move hbuf, move bbuf)
+    }
+
+    /// Polls for the next completed HTTP/3 request across all connected QUIC clients.
+    pub fn poll_request(mut self, timeout_ms: i64) -> Result[Option[H3IncomingRequest], H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let mut hcap: i64 = 8192
+        let mut bcap: i64 = 16384
+        let mut attempts: i64 = 0
+        while attempts < 8 {
+            let (rc, cid, sid, nh, nb, move hbuf, move bbuf) =
+                self.poll_request_once(timeout_ms, hcap, bcap)
+            if rc == ABI_OK {
+                let parsed = parse_h3_request(sid, hbuf.as_slice(), move bbuf)?
+                return Ok(Some(H3IncomingRequest { conn_id: cid, request: move parsed }))
+            }
+            if rc == ABI_ERR_WOULD_BLOCK || rc == ABI_ERR_TIMED_OUT {
+                return Ok(None)
+            }
+            if rc == ABI_ERR_BUFFER_TOO_SMALL {
+                if nh > hcap { hcap = nh }
+                if nb > bcap { bcap = nb }
+                if hcap > 16777216 || bcap > 67108864 {
+                    return Err(H3Err.HeaderTooLarge)
+                }
+                attempts += 1
+                continue
+            }
+            return Err(map_h3_err(rc))
+        }
+        return Err(H3Err.HeaderTooLarge)
+    }
+
+    pub fn send_response(
+        mut self,
+        conn_id: u64,
+        stream_id: i64,
+        status: u16,
+        headers: []H3Header,
+        body: []u8,
+    ) -> Result[void, H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let hdr_block = encode_h3_resp_headers(status, headers)?
+        let rc = unsafe {
+            kova_web_h3_server_send_response(
+                h3_ptr(self.raw),
+                conn_id,
+                stream_id,
+                hdr_block.as_slice().as_ptr(),
+                builtin.lossy_to[usize](hdr_block.len()),
+                slice_ptr(body),
+                builtin.lossy_to[usize](body.len()),
+            )
+        }
+        if rc != ABI_OK { return Err(map_h3_err(rc)) }
+        return Ok(void)
+    }
+
+    /// Converts and sends a high-level `web.Response` on the given HTTP/3 connection & stream.
+    pub fn respond_web(mut self, conn_id: u64, stream_id: i64, resp: Response) -> Result[void, H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let hdr_block = encode_h3_web_response_headers(resp)?
+        let wire = resp.into_http_response()
+        let rc = unsafe {
+            kova_web_h3_server_send_response(
+                h3_ptr(self.raw),
+                conn_id,
+                stream_id,
+                hdr_block.as_slice().as_ptr(),
+                builtin.lossy_to[usize](hdr_block.len()),
+                slice_ptr(wire.body.as_slice()),
+                builtin.lossy_to[usize](wire.body.len()),
+            )
+        }
+        if rc != ABI_OK { return Err(map_h3_err(rc)) }
+        return Ok(void)
+    }
+
+    /// Advances QUIC timers and flushes outgoing HTTP/3 packets on the server UDP socket.
+    pub fn drive(mut self, timeout_ms: i64) -> Result[void, H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let rc = unsafe { kova_web_h3_server_drive(h3_ptr(self.raw), timeout_ms) }
+        if rc != ABI_OK { return Err(map_h3_err(rc)) }
+        return Ok(void)
+    }
+
+    /// Serves up to `max_requests` HTTP/3 requests directly through `router`, flushing
+    /// responses cleanly before returning.
+    pub fn serve_requests(mut self, router: Router, max_requests: i64, timeout_ms: i64) -> Result[i64, H3Err] {
+        let mut served: i64 = 0
+        while max_requests <= 0 || served < max_requests {
+            let next = self.poll_request(timeout_ms)?
+            let Some(move incoming) = next else { break }
+            let ctx = incoming.request.to_ctx()
+            let resp = router.handle_ctx(ctx)
+            self.respond_web(incoming.conn_id, incoming.request.stream_id, resp)?
+            served += 1
+        }
+        // Drive briefly to flush queued response packets and process ACKs.
+        let mut i: i64 = 0
+        while i < 12 {
+            let _ = self.drive(15)
+            i += 1
+        }
+        return Ok(served)
+    }
+
+    /// Sends an HTTP/3 graceful shutdown notice (GOAWAY) to `conn_id` (`0` = all connections).
+    pub fn goaway(mut self, conn_id: u64) -> Result[void, H3Err] {
+        if self.raw == 0 { return Err(H3Err.Closed) }
+        let rc = unsafe { kova_web_h3_server_goaway(h3_ptr(self.raw), conn_id) }
+        if rc != ABI_OK { return Err(map_h3_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn close(move self) -> void {}
+}
+
+/// Returns a `web.Middleware` that advertises HTTP/3 availability via the `Alt-Svc` header.
+pub fn alt_svc_middleware(h3_port: u16, max_age_secs: i64) -> Middleware {
+    let ma = if max_age_secs > 0 { max_age_secs } else { 86400 }
+    let value = "h3=\":" + fmt_i64(builtin.to[i64](h3_port)) + "\"; ma=" + fmt_i64(ma)
+    return Middleware.ResponseHeader("Alt-Svc", value)
+}

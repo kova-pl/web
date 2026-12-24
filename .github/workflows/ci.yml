@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build & Test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x86_64
+            os: ubuntu-24.04
+          - platform: macOS arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install native C transport dependencies
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends \
+              cmake ninja-build pkg-config libgnutls28-dev openssl curl
+          else
+            brew install cmake ninja pkg-config gnutls
+          fi
+
+      - name: Install Kova toolchain (pinned nightly)
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        with:
+          version: "0.0.0-nightly.202612240824"
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build native H2/QUIC/H3 transport library and run C ABI tests
+        run: python3 scripts/build_native.py
+
+      - name: Run pure-Kova E2E, protocol, and security suites
+        env:
+          KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
+        run: |
+          set -euo pipefail
+          python3 tests/verify_web_e2e.py
+          python3 tests/verify_web_protocols.py
+          (cd tests/unit && "$KOVA_BIN" test tests/prod_security_openapi_test.kova --sanitize=mem)
+
+      - name: Run H2/QUIC/H3 loopback, curl interop, and memory sanitizer suite
+        env:
+          KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
+        run: python3 tests/verify_transport_h2_h3.py
