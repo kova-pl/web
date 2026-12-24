@@ -157,7 +157,11 @@ else()
       "-DOUTPUT=${BUNDLE_ARCHIVE}"
       "-DAR=${CMAKE_AR}"
       "-DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-      "-DLIBS=$<TARGET_FILE:kova_web_transport_core>|$<TARGET_FILE:nghttp2_static>|$<TARGET_FILE:ngtcp2_static>|$<TARGET_FILE:ngtcp2_crypto_gnutls_static>|$<TARGET_FILE:nghttp3_static>"
+      "-DLIB1=$<TARGET_FILE:kova_web_transport_core>"
+      "-DLIB2=$<TARGET_FILE:nghttp2_static>"
+      "-DLIB3=$<TARGET_FILE:ngtcp2_static>"
+      "-DLIB4=$<TARGET_FILE:ngtcp2_crypto_gnutls_static>"
+      "-DLIB5=$<TARGET_FILE:nghttp3_static>"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle_ar.cmake"
     DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle_ar.cmake"
@@ -167,6 +171,7 @@ else()
       ngtcp2_crypto_gnutls_static
       nghttp3_static
     COMMENT "Bundling libkova_web_transport.a via ar -M"
+    VERBATIM
   )
 endif()
 
