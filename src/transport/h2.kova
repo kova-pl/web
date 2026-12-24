@@ -1,0 +1,1661 @@
+//! Backend-agnostic HTTP/2 transport layer (`web.transport.h2`).
+//!
+//! Provides RAII `@unique` client and server connections with multiplexed
+//! streams, explicit flow-control window management, GOAWAY, PING, structured
+//! headers, sans-IO framing, TCP (`h2c`), TLS ALPN (`h2`), and direct `Router`
+//! dispatch integration.
+
+package web.transport.h2
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.ffi.{OutPtr}
+import std.fmt.{fmt_i64}
+import std.http.types.{HttpRequest}
+import std.io.{Reader, Writer, write_all}
+import std.task.{monotonic_now_ns}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim}
+import std.tls.{TlsStream}
+import web.{Ctx, Response, Router, RouteParams}
+import web.transport.codec.{
+    append_header_pair, ascii_lower, bytes_slice_to_string, clone_bytes, cstr_ptr,
+    is_forbidden_h2_h3_header, parse_status_u16, read_u32_le, same_ascii_ci,
+    slice_ptr, split_path_query, try_to_cstr,
+}
+
+const ABI_OK: i32 = 0
+const ABI_ERR_INVALID: i32 = -1
+const ABI_ERR_IO: i32 = -2
+const ABI_ERR_TLS: i32 = -3
+const ABI_ERR_PROTOCOL: i32 = -4
+const ABI_ERR_FLOW_CONTROL: i32 = -5
+const ABI_ERR_STREAM_CLOSED: i32 = -6
+const ABI_ERR_STREAM_RESET: i32 = -7
+const ABI_ERR_GOAWAY: i32 = -8
+const ABI_ERR_HEADER_TOO_LARGE: i32 = -9
+const ABI_ERR_FRAME_TOO_LARGE: i32 = -10
+const ABI_ERR_TIMED_OUT: i32 = -11
+const ABI_ERR_CANCELED: i32 = -12
+const ABI_ERR_CLOSED: i32 = -13
+const ABI_ERR_WOULD_BLOCK: i32 = -14
+const ABI_ERR_OUT_OF_MEMORY: i32 = -15
+const ABI_ERR_HANDSHAKE: i32 = -16
+const ABI_ERR_BUFFER_TOO_SMALL: i32 = -21
+
+const EVT_NONE: i32 = 0
+const EVT_HEADERS: i32 = 1
+const EVT_DATA: i32 = 2
+const EVT_STREAM_END: i32 = 3
+const EVT_STREAM_RESET: i32 = 4
+const EVT_GOAWAY: i32 = 5
+const EVT_WINDOW_UPDATE: i32 = 6
+const EVT_PING_ACK: i32 = 7
+const EVT_CLOSED: i32 = 8
+
+const FLAG_END_STREAM: u32 = 1
+const MAX_H2_BODY_BYTES: i64 = 16777216
+const H2_ERR_ENHANCE_YOUR_CALM: u32 = 11
+
+@repr(.c)
+struct RawH2Config {
+    max_concurrent_streams: u32,
+    initial_window_size: u32,
+    initial_conn_window_size: u32,
+    max_frame_size: u32,
+    max_header_list_size: u32,
+    reserved: u32,
+    idle_timeout_ms: i64,
+    request_timeout_ms: i64,
+    insecure_skip_verify: i32,
+    reserved2: i32,
+    cert_file: *const u8,
+    key_file: *const u8,
+    ca_file: *const u8,
+}
+
+extern "C" fn kova_web_h2_conn_new_client(cfg: *const RawH2Config, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_h2_conn_new_server(cfg: *const RawH2Config, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_h2_client_connect_tcp(host: *const u8, port: u16, cfg: *const RawH2Config, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_h2_client_connect_tls(host: *const u8, port: u16, sni: *const u8, cfg: *const RawH2Config, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_h2_listener_bind(host: *const u8, port: u16, use_tls: i32, cfg: *const RawH2Config, out_err: *mut i32) -> *mut u8
+extern "C" fn kova_web_h2_listener_local_port(listener: *mut u8) -> u16
+extern "C" fn kova_web_h2_listener_accept(listener: *mut u8, timeout_ms: i64, out_err: *mut i32) -> *mut u8
+@no_suspend
+extern "C" fn kova_web_h2_listener_destroy(listener: *mut u8) -> void
+@no_suspend
+extern "C" fn kova_web_h2_conn_destroy(conn: *mut u8) -> void
+extern "C" fn kova_web_h2_conn_feed(conn: *mut u8, data: *const u8, len: usize, out_err: *mut i32) -> i64
+extern "C" fn kova_web_h2_conn_drain(conn: *mut u8, out: *mut u8, cap: usize, out_err: *mut i32) -> i64
+extern "C" fn kova_web_h2_conn_pump(conn: *mut u8, timeout_ms: i64) -> i32
+extern "C" fn kova_web_h2_conn_is_closed(conn: *mut u8) -> i32
+extern "C" fn kova_web_h2_conn_alpn(conn: *mut u8, out: *mut u8, cap: usize) -> i64
+extern "C" fn kova_web_h2_submit_request(conn: *mut u8, hdr_block: *const u8, hdr_len: usize, body: *const u8, body_len: usize, end_stream: i32, out_err: *mut i32) -> i32
+extern "C" fn kova_web_h2_submit_response(conn: *mut u8, stream_id: i32, hdr_block: *const u8, hdr_len: usize, body: *const u8, body_len: usize, end_stream: i32) -> i32
+extern "C" fn kova_web_h2_submit_data(conn: *mut u8, stream_id: i32, data: *const u8, len: usize, end_stream: i32) -> i32
+extern "C" fn kova_web_h2_reset_stream(conn: *mut u8, stream_id: i32, error_code: u32) -> i32
+extern "C" fn kova_web_h2_goaway(conn: *mut u8, last_stream_id: i32, error_code: u32, debug: *const u8, debug_len: usize) -> i32
+extern "C" fn kova_web_h2_ping(conn: *mut u8, opaque_data: u64) -> i32
+extern "C" fn kova_web_h2_consume_window(conn: *mut u8, stream_id: i32, bytes: u32) -> i32
+extern "C" fn kova_web_h2_get_windows(conn: *mut u8, stream_id: i32, conn_send: *mut i32, conn_recv: *mut i32, stream_send: *mut i32, stream_recv: *mut i32) -> i32
+extern "C" fn kova_web_h2_poll_event(conn: *mut u8, timeout_ms: i64, out_kind: *mut i32, out_stream_id: *mut i32, out_flags_or_err: *mut u32, out_buf: *mut u8, out_cap: usize, out_len: *mut usize) -> i32
+
+/// Idiomatic HTTP/2 transport error enum.
+pub enum H2Err {
+    InvalidConfig,
+    Protocol(u32),
+    StreamClosed(i32, u32),
+    StreamReset(i32, u32),
+    Goaway(i32, u32),
+    FlowControl,
+    HeaderTooLarge,
+    FrameTooLarge,
+    IoFailed,
+    TlsFailed,
+    TimedOut,
+    Canceled,
+    Closed,
+    WouldBlock,
+    OutOfMemory,
+    Internal(String),
+}
+
+fn map_h2_err(code: i32) -> H2Err {
+    if code == ABI_ERR_INVALID { return H2Err.InvalidConfig }
+    if code == ABI_ERR_IO { return H2Err.IoFailed }
+    if code == ABI_ERR_TLS || code == ABI_ERR_HANDSHAKE { return H2Err.TlsFailed }
+    if code == ABI_ERR_PROTOCOL { return H2Err.Protocol(1) }
+    if code == ABI_ERR_FLOW_CONTROL { return H2Err.FlowControl }
+    if code == ABI_ERR_STREAM_CLOSED { return H2Err.StreamClosed(0, 0) }
+    if code == ABI_ERR_STREAM_RESET { return H2Err.StreamReset(0, 0) }
+    if code == ABI_ERR_GOAWAY { return H2Err.Goaway(0, 0) }
+    if code == ABI_ERR_HEADER_TOO_LARGE { return H2Err.HeaderTooLarge }
+    if code == ABI_ERR_FRAME_TOO_LARGE { return H2Err.FrameTooLarge }
+    if code == ABI_ERR_TIMED_OUT { return H2Err.TimedOut }
+    if code == ABI_ERR_CANCELED { return H2Err.Canceled }
+    if code == ABI_ERR_CLOSED { return H2Err.Closed }
+    if code == ABI_ERR_WOULD_BLOCK { return H2Err.WouldBlock }
+    if code == ABI_ERR_OUT_OF_MEMORY { return H2Err.OutOfMemory }
+    return H2Err.Internal("http2 transport error")
+}
+
+/// Configuration for HTTP/2 client and server connections.
+pub struct H2Config {
+    pub max_concurrent_streams: u32,
+    pub initial_window_size: u32,
+    pub initial_conn_window_size: u32,
+    pub max_frame_size: u32,
+    pub max_header_list_size: u32,
+    pub idle_timeout_ms: i64,
+    pub request_timeout_ms: i64,
+    pub insecure_skip_verify: bool,
+    pub cert_file: String,
+    pub key_file: String,
+    pub ca_file: String,
+}
+
+impl H2Config {
+    pub fn default() -> H2Config {
+        return H2Config {
+            max_concurrent_streams: 100,
+            initial_window_size: 65535,
+            initial_conn_window_size: 1048576,
+            max_frame_size: 16384,
+            max_header_list_size: 65536,
+            idle_timeout_ms: 30000,
+            request_timeout_ms: 15000,
+            insecure_skip_verify: false,
+            cert_file: "",
+            key_file: "",
+            ca_file: "",
+        }
+    }
+
+    pub fn with_max_concurrent_streams(mut self, n: u32) -> H2Config {
+        self.max_concurrent_streams = n
+        return self
+    }
+
+    pub fn with_initial_window_size(mut self, bytes: u32) -> H2Config {
+        self.initial_window_size = bytes
+        return self
+    }
+
+    pub fn with_initial_conn_window_size(mut self, bytes: u32) -> H2Config {
+        self.initial_conn_window_size = bytes
+        return self
+    }
+
+    pub fn with_max_frame_size(mut self, bytes: u32) -> H2Config {
+        self.max_frame_size = bytes
+        return self
+    }
+
+    pub fn with_max_header_list_size(mut self, bytes: u32) -> H2Config {
+        self.max_header_list_size = bytes
+        return self
+    }
+
+    pub fn with_idle_timeout_ms(mut self, ms: i64) -> H2Config {
+        self.idle_timeout_ms = ms
+        return self
+    }
+
+    pub fn with_request_timeout_ms(mut self, ms: i64) -> H2Config {
+        self.request_timeout_ms = ms
+        return self
+    }
+
+    pub fn with_tls_cert(mut self, cert_file: String, key_file: String) -> H2Config {
+        self.cert_file = cert_file
+        self.key_file = key_file
+        return self
+    }
+
+    pub fn with_tls_ca(mut self, ca_file: String) -> H2Config {
+        self.ca_file = ca_file
+        return self
+    }
+
+    pub fn with_insecure_skip_verify(mut self, skip: bool) -> H2Config {
+        self.insecure_skip_verify = skip
+        return self
+    }
+}
+
+/// Structured HTTP/2 header field.
+pub struct H2Header {
+    pub name: String,
+    pub value: String,
+}
+
+impl H2Header {
+    pub fn new(name: String, value: String) -> H2Header {
+        return H2Header { name: ascii_lower(name), value: value }
+    }
+}
+
+/// Snapshot of HTTP/2 connection and stream flow-control windows.
+pub struct H2FlowWindow {
+    pub conn_send: i32,
+    pub conn_recv: i32,
+    pub stream_send: i32,
+    pub stream_recv: i32,
+}
+
+/// Event kinds emitted by low-level HTTP/2 connection polling.
+pub enum H2EventKind {
+    None,
+    Headers,
+    Data,
+    StreamEnd,
+    StreamReset,
+    Goaway,
+    WindowUpdate,
+    PingAck,
+    Closed,
+}
+
+/// Single HTTP/2 event emitted from a client or server connection.
+@unique
+pub struct H2Event {
+    pub kind: H2EventKind,
+    pub stream_id: i32,
+    pub flags_or_err: u32,
+    pub payload: Bytes,
+}
+
+impl Drop for H2Event {
+    fn drop(move self) -> void {
+        let H2Event { kind: _, stream_id: _, flags_or_err: _, payload: _ } = move self
+    }
+}
+
+impl H2Event {
+    pub fn is_end_stream(self) -> bool {
+        return (self.flags_or_err & FLAG_END_STREAM) != 0
+    }
+
+    pub fn decode_headers(self) -> Result[Vec[H2Header], H2Err] {
+        return decode_h2_headers(self.payload.as_slice())
+    }
+}
+
+fn cstr_or_invalid(text: String) -> Result[Bytes, H2Err] {
+    if let Some(move buf) = try_to_cstr(text) {
+        return Ok(move buf)
+    }
+    return Err(H2Err.InvalidConfig)
+}
+
+fn format_h2_raw_headers(authority: String, headers: Vec[H2Header]) -> String {
+    let mut has_host = false
+    let mut i: i64 = 0
+    while i < headers.len() {
+        let h = headers.index_get(i)
+        if same_ascii_ci(h.name, "host") {
+            has_host = true
+            break
+        }
+        i += 1
+    }
+    let mut buf = Bytes.try_with_capacity(256) catch { return "" }
+    if authority != "" && !has_host {
+        buf.append_str("host: ") catch {}
+        buf.append_str(authority) catch {}
+        buf.append_str("\r\n") catch {}
+    }
+    i = 0
+    while i < headers.len() {
+        let h = headers.index_get(i)
+        buf.append_str(h.name) catch {}
+        buf.append_str(": ") catch {}
+        buf.append_str(h.value) catch {}
+        buf.append_str("\r\n") catch {}
+        i += 1
+    }
+    return buf.to_str() catch { "" }
+}
+
+/// Complete HTTP/2 request received on a server connection.
+@unique
+pub struct H2Request {
+    pub stream_id: i32,
+    pub method: String,
+    pub scheme: String,
+    pub authority: String,
+    pub path: String,
+    pub headers: Vec[H2Header],
+    pub body: Bytes,
+}
+
+impl Drop for H2Request {
+    fn drop(move self) -> void {
+        let H2Request {
+            stream_id: _, method: _, scheme: _, authority: _, path: _, headers: _, body: _,
+        } = move self
+    }
+}
+
+impl H2Request {
+    pub fn header(self, name: String) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.headers.len() {
+            let h = self.headers.index_get(i)
+            if same_ascii_ci(h.name, name) {
+                return Some(h.value)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn body_str(self) -> String {
+        return bytes_slice_to_string(self.body.as_slice())
+    }
+
+    pub fn body_slice(self) -> []u8 {
+        return self.body.as_slice()
+    }
+
+    /// Converts this HTTP/2 request into a `web.Ctx` for `Router` dispatch,
+    /// preserving exact byte length and non-UTF-8 status for `BodyLimit`.
+    pub fn to_ctx(self, alpn: String) -> Ctx {
+        let (clean_path, query) = split_path_query(self.path)
+        let raw_headers = format_h2_raw_headers(self.authority, self.headers)
+        let body_copy = clone_bytes(self.body.as_slice())
+        let proto = if alpn != "" { alpn } else { "h2" }
+        let req = HttpRequest {
+            method: self.method,
+            path: clean_path,
+            query: query,
+            headers: raw_headers,
+            body: move body_copy,
+            peer: None,
+        }
+        return Ctx.from_request(move req, RouteParams.empty()).with_alpn(proto)
+    }
+}
+
+/// Complete HTTP/2 response received on a client connection.
+@unique
+pub struct H2Response {
+    pub stream_id: i32,
+    pub status: u16,
+    pub headers: Vec[H2Header],
+    pub body: Bytes,
+}
+
+impl Drop for H2Response {
+    fn drop(move self) -> void {
+        let H2Response { stream_id: _, status: _, headers: _, body: _ } = move self
+    }
+}
+
+impl H2Response {
+    pub fn header(self, name: String) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.headers.len() {
+            let h = self.headers.index_get(i)
+            if same_ascii_ci(h.name, name) {
+                return Some(h.value)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn body_str(self) -> String {
+        return bytes_slice_to_string(self.body.as_slice())
+    }
+
+    pub fn body_slice(self) -> []u8 {
+        return self.body.as_slice()
+    }
+}
+
+@unique
+struct PartialH2Resp {
+    stream_id: i32,
+    status: u16,
+    headers: Vec[H2Header],
+    body: Bytes,
+    done: bool,
+    reset: bool,
+    reset_code: u32,
+}
+
+impl Drop for PartialH2Resp {
+    fn drop(move self) -> void {
+        let PartialH2Resp {
+            stream_id: _, status: _, headers: _, body: _, done: _, reset: _, reset_code: _,
+        } = move self
+    }
+}
+
+fn find_partial_resp_idx(pending: Vec[PartialH2Resp], sid: i32) -> i64 {
+    let mut i: i64 = 0
+    while i < pending.len() {
+        if let Some(view) = pending.get(i) {
+            if view[0].stream_id == sid {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn decode_h2_headers(raw: []u8) -> Result[Vec[H2Header], H2Err] {
+    let mut out = Vec[H2Header].new()
+    let size = raw.len()
+    let mut pos: i64 = 0
+    while pos < size {
+        if size - pos < 4 { return Err(H2Err.Protocol(1)) }
+        let nlen = builtin.to[i64](read_u32_le(raw, pos))
+        pos += 4
+        if nlen < 0 || size - pos < nlen { return Err(H2Err.Protocol(1)) }
+        let name = bytes_slice_to_string(raw[pos..pos + nlen])
+        pos += nlen
+        if size - pos < 4 { return Err(H2Err.Protocol(1)) }
+        let vlen = builtin.to[i64](read_u32_le(raw, pos))
+        pos += 4
+        if vlen < 0 || size - pos < vlen { return Err(H2Err.Protocol(1)) }
+        let value = bytes_slice_to_string(raw[pos..pos + vlen])
+        pos += vlen
+        out.push(H2Header { name: name, value: value })
+    }
+    return Ok(move out)
+}
+
+fn encode_request_headers(
+    method: String,
+    scheme: String,
+    authority: String,
+    path: String,
+    headers: []H2Header,
+) -> Result[Bytes, H2Err] {
+    if method == "" || path == "" {
+        return Err(H2Err.InvalidConfig)
+    }
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(H2Err.OutOfMemory) }
+    if !append_header_pair(mut out, ":method", method) ||
+       !append_header_pair(mut out, ":scheme", if scheme != "" { scheme } else { "http" }) ||
+       !append_header_pair(mut out, ":authority", if authority != "" { authority } else { "localhost" }) ||
+       !append_header_pair(mut out, ":path", path) {
+        return Err(H2Err.OutOfMemory)
+    }
+    let mut i: i64 = 0
+    while i < headers.len() {
+        let h = headers[i]
+        let lname = ascii_lower(h.name)
+        if !is_forbidden_h2_h3_header(lname) {
+            if !append_header_pair(mut out, lname, h.value) {
+                return Err(H2Err.OutOfMemory)
+            }
+        }
+        i += 1
+    }
+    return Ok(move out)
+}
+
+fn encode_response_headers(status: u16, headers: []H2Header) -> Result[Bytes, H2Err] {
+    if status < 100 || status > 599 {
+        return Err(H2Err.InvalidConfig)
+    }
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(H2Err.OutOfMemory) }
+    if !append_header_pair(mut out, ":status", fmt_i64(builtin.to[i64](status))) {
+        return Err(H2Err.OutOfMemory)
+    }
+    let mut i: i64 = 0
+    while i < headers.len() {
+        let h = headers[i]
+        let lname = ascii_lower(h.name)
+        if !is_forbidden_h2_h3_header(lname) {
+            if !append_header_pair(mut out, lname, h.value) {
+                return Err(H2Err.OutOfMemory)
+            }
+        }
+        i += 1
+    }
+    return Ok(move out)
+}
+
+fn encode_web_response_headers(resp: Response) -> Result[Bytes, H2Err] {
+    let status = if resp.status >= 100 && resp.status <= 599 { resp.status } else { 500 }
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(H2Err.OutOfMemory) }
+    if !append_header_pair(mut out, ":status", fmt_i64(builtin.to[i64](status))) {
+        return Err(H2Err.OutOfMemory)
+    }
+    if resp.content_type != "" && status != 204 && status != 304 {
+        if !append_header_pair(mut out, "content-type", resp.content_type) {
+            return Err(H2Err.OutOfMemory)
+        }
+    }
+    let size = byte_len(resp.headers)
+    let mut pos: i64 = 0
+    while pos < size {
+        let end = find_byte_offset(resp.headers, "\r\n", pos) ?? size
+        let Some(colon) = find_byte_offset(resp.headers, ":", pos) else { break }
+        if colon < end {
+            let name = ascii_lower(trim(byte_slice(resp.headers, pos, colon)))
+            let value = trim(byte_slice(resp.headers, colon + 1, end))
+            if !is_forbidden_h2_h3_header(name) {
+                if !append_header_pair(mut out, name, value) {
+                    return Err(H2Err.OutOfMemory)
+                }
+            }
+        }
+        pos = end + 2
+    }
+    return Ok(move out)
+}
+
+fn raw_ptr(raw: i64) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](raw)) }
+}
+
+fn event_kind_from_i32(k: i32) -> H2EventKind {
+    if k == EVT_HEADERS { return H2EventKind.Headers }
+    if k == EVT_DATA { return H2EventKind.Data }
+    if k == EVT_STREAM_END { return H2EventKind.StreamEnd }
+    if k == EVT_STREAM_RESET { return H2EventKind.StreamReset }
+    if k == EVT_GOAWAY { return H2EventKind.Goaway }
+    if k == EVT_WINDOW_UPDATE { return H2EventKind.WindowUpdate }
+    if k == EVT_PING_ACK { return H2EventKind.PingAck }
+    if k == EVT_CLOSED { return H2EventKind.Closed }
+    return H2EventKind.None
+}
+
+fn poll_event_once(handle: i64, timeout_ms: i64, cap: i64) -> (i32, i32, i32, u32, i64, Bytes) {
+    let mut kind = OutPtr[i32].new(0)
+    let mut sid = OutPtr[i32].new(0)
+    let mut flags = OutPtr[u32].new(0)
+    let mut out_len = OutPtr[usize].new(0)
+    let mut buf = Bytes.try_with_capacity(cap) catch {
+        return (ABI_ERR_OUT_OF_MEMORY, 0, 0, 0, 0, Bytes.new())
+    }
+    buf.set_len(cap)
+    let rc = unsafe {
+        kova_web_h2_poll_event(
+            raw_ptr(handle),
+            timeout_ms,
+            kind.as_mut_ptr(),
+            sid.as_mut_ptr(),
+            flags.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            builtin.lossy_to[usize](cap),
+            out_len.as_mut_ptr(),
+        )
+    }
+    let needed = builtin.lossy_to[i64](out_len.get())
+    if rc == ABI_OK {
+        buf.set_len(needed)
+    } else {
+        buf.set_len(0)
+    }
+    return (rc, kind.get(), sid.get(), flags.get(), needed, move buf)
+}
+
+fn poll_event_raw(handle: i64, timeout_ms: i64) -> Result[H2Event, H2Err] {
+    if handle == 0 { return Err(H2Err.Closed) }
+    let mut cap: i64 = 16384
+    let mut attempts: i64 = 0
+    while attempts < 8 {
+        let (rc, kind, sid, flags, needed, move buf) = poll_event_once(handle, timeout_ms, cap)
+        if rc == ABI_OK {
+            return Ok(H2Event {
+                kind: event_kind_from_i32(kind),
+                stream_id: sid,
+                flags_or_err: flags,
+                payload: move buf,
+            })
+        }
+        if rc == ABI_ERR_BUFFER_TOO_SMALL {
+            if needed <= cap || needed > 67108864 {
+                return Err(H2Err.FrameTooLarge)
+            }
+            cap = needed
+            attempts += 1
+            continue
+        }
+        return Err(map_h2_err(rc))
+    }
+    return Err(H2Err.FrameTooLarge)
+}
+
+fn feed_raw(handle: i64, data: []u8) -> Result[i64, H2Err] {
+    if handle == 0 { return Err(H2Err.Closed) }
+    let mut err = OutPtr[i32].new(0)
+    let n = unsafe {
+        kova_web_h2_conn_feed(
+            raw_ptr(handle),
+            slice_ptr(data),
+            builtin.lossy_to[usize](data.len()),
+            err.as_mut_ptr(),
+        )
+    }
+    if err.get() != ABI_OK || n < 0 {
+        return Err(map_h2_err(err.get()))
+    }
+    return Ok(n)
+}
+
+fn drain_raw(handle: i64, max_bytes: i64) -> Result[Bytes, H2Err] {
+    if handle == 0 { return Err(H2Err.Closed) }
+    let cap = if max_bytes > 0 { max_bytes } else { 16384 }
+    let mut buf = Bytes.try_with_capacity(cap) catch { return Err(H2Err.OutOfMemory) }
+    buf.set_len(cap)
+    let mut err = OutPtr[i32].new(0)
+    let n = unsafe {
+        kova_web_h2_conn_drain(
+            raw_ptr(handle),
+            buf.as_mut_ptr(),
+            builtin.lossy_to[usize](cap),
+            err.as_mut_ptr(),
+        )
+    }
+    if err.get() != ABI_OK || n < 0 {
+        return Err(map_h2_err(err.get()))
+    }
+    buf.set_len(n)
+    return Ok(move buf)
+}
+
+fn get_windows_raw(handle: i64, stream_id: i32) -> Result[H2FlowWindow, H2Err] {
+    if handle == 0 { return Err(H2Err.Closed) }
+    let mut cs = OutPtr[i32].new(0)
+    let mut cr = OutPtr[i32].new(0)
+    let mut ss = OutPtr[i32].new(0)
+    let mut sr = OutPtr[i32].new(0)
+    let rc = unsafe {
+        kova_web_h2_get_windows(
+            raw_ptr(handle),
+            stream_id,
+            cs.as_mut_ptr(),
+            cr.as_mut_ptr(),
+            ss.as_mut_ptr(),
+            sr.as_mut_ptr(),
+        )
+    }
+    if rc != ABI_OK { return Err(map_h2_err(rc)) }
+    return Ok(H2FlowWindow {
+        conn_send: cs.get(),
+        conn_recv: cr.get(),
+        stream_send: ss.get(),
+        stream_recv: sr.get(),
+    })
+}
+
+fn alpn_raw(handle: i64) -> String {
+    if handle == 0 { return "" }
+    let mut buf = Bytes.try_with_capacity(32) catch { return "" }
+    buf.set_len(32)
+    let n = unsafe { kova_web_h2_conn_alpn(raw_ptr(handle), buf.as_mut_ptr(), 32) }
+    if n <= 0 { return "" }
+    buf.set_len(n)
+    return buf.to_str() catch { "" }
+}
+
+fn make_partial_resp(stream_id: i32, move parsed: Vec[H2Header], done: bool) -> PartialH2Resp {
+    let mut status: u16 = 0
+    let mut headers = Vec[H2Header].new()
+    let mut i: i64 = 0
+    while i < parsed.len() {
+        let h = parsed.index_get(i)
+        if h.name == ":status" {
+            status = parse_status_u16(h.value)
+        } else {
+            headers.push(h)
+        }
+        i += 1
+    }
+    return PartialH2Resp {
+        stream_id: stream_id,
+        status: status,
+        headers: move headers,
+        body: Bytes.new(),
+        done: done,
+        reset: false,
+        reset_code: 0,
+    }
+}
+
+/// Move-only RAII HTTP/2 client connection.
+@unique
+pub struct H2ClientConn {
+    raw: i64,
+    default_scheme: String,
+    default_authority: String,
+    pending: Vec[PartialH2Resp],
+}
+
+impl Drop for H2ClientConn {
+    fn drop(move self) -> void {
+        let H2ClientConn { raw, default_scheme: _, default_authority: _, pending: _ } = move self
+        if raw != 0 {
+            unsafe { kova_web_h2_conn_destroy(raw_ptr(raw)) }
+        }
+    }
+}
+
+impl H2ClientConn {
+    /// Creates an in-memory sans-IO HTTP/2 client connection.
+    pub fn new_sansio(config: H2Config) -> Result[H2ClientConn, H2Err] {
+        let cert_b = cstr_or_invalid(config.cert_file)?
+        let key_b = cstr_or_invalid(config.key_file)?
+        let ca_b = cstr_or_invalid(config.ca_file)?
+        let raw_cfg = RawH2Config {
+            max_concurrent_streams: config.max_concurrent_streams,
+            initial_window_size: config.initial_window_size,
+            initial_conn_window_size: config.initial_conn_window_size,
+            max_frame_size: config.max_frame_size,
+            max_header_list_size: config.max_header_list_size,
+            reserved: 0,
+            idle_timeout_ms: config.idle_timeout_ms,
+            request_timeout_ms: config.request_timeout_ms,
+            insecure_skip_verify: if config.insecure_skip_verify { 1 } else { 0 },
+            reserved2: 0,
+            cert_file: cstr_ptr(cert_b),
+            key_file: cstr_ptr(key_b),
+            ca_file: cstr_ptr(ca_b),
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe { kova_web_h2_conn_new_client(&raw_cfg, err.as_mut_ptr()) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h2_err(err.get()))
+        }
+        return Ok(H2ClientConn {
+            raw: addr,
+            default_scheme: "http",
+            default_authority: "localhost",
+            pending: Vec[PartialH2Resp].new(),
+        })
+    }
+
+    /// Connects a cleartext HTTP/2 (`h2c` prior-knowledge) client over TCP.
+    pub fn connect_h2c(host: String, port: u16, config: H2Config) -> Result[H2ClientConn, H2Err] {
+        let host_b = cstr_or_invalid(host)?
+        let cert_b = cstr_or_invalid(config.cert_file)?
+        let key_b = cstr_or_invalid(config.key_file)?
+        let ca_b = cstr_or_invalid(config.ca_file)?
+        let raw_cfg = RawH2Config {
+            max_concurrent_streams: config.max_concurrent_streams,
+            initial_window_size: config.initial_window_size,
+            initial_conn_window_size: config.initial_conn_window_size,
+            max_frame_size: config.max_frame_size,
+            max_header_list_size: config.max_header_list_size,
+            reserved: 0,
+            idle_timeout_ms: config.idle_timeout_ms,
+            request_timeout_ms: config.request_timeout_ms,
+            insecure_skip_verify: if config.insecure_skip_verify { 1 } else { 0 },
+            reserved2: 0,
+            cert_file: cstr_ptr(cert_b),
+            key_file: cstr_ptr(key_b),
+            ca_file: cstr_ptr(ca_b),
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe { kova_web_h2_client_connect_tcp(cstr_ptr(host_b), port, &raw_cfg, err.as_mut_ptr()) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h2_err(err.get()))
+        }
+        return Ok(H2ClientConn {
+            raw: addr,
+            default_scheme: "http",
+            default_authority: host + ":" + fmt_i64(builtin.to[i64](port)),
+            pending: Vec[PartialH2Resp].new(),
+        })
+    }
+
+    /// Connects a TLS ALPN `"h2"` HTTP/2 client over TCP.
+    pub fn connect_tls(host: String, port: u16, server_name: String, config: H2Config) -> Result[H2ClientConn, H2Err] {
+        let host_b = cstr_or_invalid(host)?
+        let sni_b = cstr_or_invalid(server_name)?
+        let cert_b = cstr_or_invalid(config.cert_file)?
+        let key_b = cstr_or_invalid(config.key_file)?
+        let ca_b = cstr_or_invalid(config.ca_file)?
+        let raw_cfg = RawH2Config {
+            max_concurrent_streams: config.max_concurrent_streams,
+            initial_window_size: config.initial_window_size,
+            initial_conn_window_size: config.initial_conn_window_size,
+            max_frame_size: config.max_frame_size,
+            max_header_list_size: config.max_header_list_size,
+            reserved: 0,
+            idle_timeout_ms: config.idle_timeout_ms,
+            request_timeout_ms: config.request_timeout_ms,
+            insecure_skip_verify: if config.insecure_skip_verify { 1 } else { 0 },
+            reserved2: 0,
+            cert_file: cstr_ptr(cert_b),
+            key_file: cstr_ptr(key_b),
+            ca_file: cstr_ptr(ca_b),
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe { kova_web_h2_client_connect_tls(cstr_ptr(host_b), port, cstr_ptr(sni_b), &raw_cfg, err.as_mut_ptr()) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h2_err(err.get()))
+        }
+        let auth = if server_name != "" { server_name } else { host }
+        return Ok(H2ClientConn {
+            raw: addr,
+            default_scheme: "https",
+            default_authority: auth,
+            pending: Vec[PartialH2Resp].new(),
+        })
+    }
+
+    pub fn feed(mut self, data: []u8) -> Result[i64, H2Err] {
+        return feed_raw(self.raw, data)
+    }
+
+    pub fn drain(mut self, max_bytes: i64) -> Result[Bytes, H2Err] {
+        return drain_raw(self.raw, max_bytes)
+    }
+
+    pub fn pump(mut self, timeout_ms: i64) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_conn_pump(raw_ptr(self.raw), timeout_ms) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn submit_request(
+        mut self,
+        method: String,
+        path: String,
+        headers: []H2Header,
+        body: []u8,
+        end_stream: bool,
+    ) -> Result[i32, H2Err] {
+        return self.submit_request_with_authority(
+            method, self.default_scheme, self.default_authority, path, headers, body, end_stream,
+        )
+    }
+
+    pub fn submit_request_with_authority(
+        mut self,
+        method: String,
+        scheme: String,
+        authority: String,
+        path: String,
+        headers: []H2Header,
+        body: []u8,
+        end_stream: bool,
+    ) -> Result[i32, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let hdr_block = encode_request_headers(method, scheme, authority, path, headers)?
+        let mut err = OutPtr[i32].new(0)
+        let sid = unsafe {
+            kova_web_h2_submit_request(
+                raw_ptr(self.raw),
+                hdr_block.as_slice().as_ptr(),
+                builtin.lossy_to[usize](hdr_block.len()),
+                slice_ptr(body),
+                builtin.lossy_to[usize](body.len()),
+                if end_stream { 1 } else { 0 },
+                err.as_mut_ptr(),
+            )
+        }
+        if sid <= 0 || err.get() != ABI_OK {
+            return Err(map_h2_err(err.get()))
+        }
+        return Ok(sid)
+    }
+
+    pub fn send_data(mut self, stream_id: i32, data: []u8, end_stream: bool) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe {
+            kova_web_h2_submit_data(
+                raw_ptr(self.raw),
+                stream_id,
+                slice_ptr(data),
+                builtin.lossy_to[usize](data.len()),
+                if end_stream { 1 } else { 0 },
+            )
+        }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn reset_stream(mut self, stream_id: i32, error_code: u32) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_reset_stream(raw_ptr(self.raw), stream_id, error_code) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn goaway(mut self, last_stream_id: i32, error_code: u32, debug: []u8) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe {
+            kova_web_h2_goaway(
+                raw_ptr(self.raw),
+                last_stream_id,
+                error_code,
+                slice_ptr(debug),
+                builtin.lossy_to[usize](debug.len()),
+            )
+        }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn ping(mut self, opaque_data: u64) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_ping(raw_ptr(self.raw), opaque_data) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn consume_window(mut self, stream_id: i32, bytes: u32) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_consume_window(raw_ptr(self.raw), stream_id, bytes) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn flow_window(self, stream_id: i32) -> Result[H2FlowWindow, H2Err] {
+        return get_windows_raw(self.raw, stream_id)
+    }
+
+    pub fn poll_event(mut self, timeout_ms: i64) -> Result[H2Event, H2Err] {
+        return poll_event_raw(self.raw, timeout_ms)
+    }
+
+    /// Sends an HTTP/2 request and awaits its complete response (safe with concurrent
+    /// multiplexed streams in flight; events for other streams are buffered).
+    pub fn request(
+        mut self,
+        method: String,
+        path: String,
+        headers: []H2Header,
+        body: []u8,
+        timeout_ms: i64,
+    ) -> Result[H2Response, H2Err] {
+        let sid = self.submit_request(method, path, headers, body, true)?
+        return self.recv_response(sid, timeout_ms)
+    }
+
+    /// Awaits the complete response for `target_stream_id` while preserving buffered
+    /// events for any other multiplexed streams in flight on this connection.
+    pub fn recv_response(mut self, target_stream_id: i32, timeout_ms: i64) -> Result[H2Response, H2Err] {
+        let deadline_ns = if timeout_ms > 0 {
+            monotonic_now_ns().saturating_add(timeout_ms.saturating_mul(1000000))
+        } else {
+            0
+        }
+
+        while true {
+            let existing = find_partial_resp_idx(self.pending, target_stream_id)
+            if existing >= 0 {
+                let mut is_ready = false
+                let mut is_reset = false
+                let mut reset_code: u32 = 0
+                if let Some(view) = self.pending.get(existing) {
+                    is_ready = view[0].done
+                    is_reset = view[0].reset
+                    reset_code = view[0].reset_code
+                }
+                if is_reset {
+                    let _ = self.pending.swap_remove(existing)
+                    return Err(H2Err.StreamReset(target_stream_id, reset_code))
+                }
+                if is_ready {
+                    if let Some(move part) = self.pending.swap_remove(existing) {
+                        let PartialH2Resp {
+                            stream_id, status, headers, body, done: _, reset: _, reset_code: _,
+                        } = move part
+                        return Ok(H2Response {
+                            stream_id: stream_id,
+                            status: status,
+                            headers: move headers,
+                            body: move body,
+                        })
+                    }
+                }
+            }
+
+            let rem_ms = if timeout_ms > 0 {
+                let left_ns = deadline_ns.saturating_sub(monotonic_now_ns())
+                if left_ns <= 0 { return Err(H2Err.TimedOut) }
+                let ms = left_ns / 1000000
+                if ms > 0 { ms } else { 1 }
+            } else {
+                timeout_ms
+            }
+
+            let ev = self.poll_event(rem_ms)?
+            match ev.kind {
+                H2EventKind.None => { return Err(H2Err.WouldBlock) },
+                H2EventKind.Headers => {
+                    let idx = find_partial_resp_idx(self.pending, ev.stream_id)
+                    if idx >= 0 {
+                        let mut is_interim = false
+                        if let Some(view) = self.pending.get(idx) {
+                            is_interim = view[0].status >= 100 && view[0].status < 200
+                        }
+                        if is_interim {
+                            // Replace interim 1xx informational headers with the subsequent HEADERS block
+                            let parsed = ev.decode_headers()?
+                            let _ = self.pending.swap_remove(idx)
+                            self.pending.push(make_partial_resp(ev.stream_id, move parsed, ev.is_end_stream()))
+                        } else if ev.is_end_stream() {
+                            // Trailing HEADERS frame on an already-started >=200 response stream
+                            if let Some(view) = self.pending.get_mut(idx) {
+                                view[0].done = true
+                            }
+                        }
+                    } else {
+                        let parsed = ev.decode_headers()?
+                        self.pending.push(make_partial_resp(ev.stream_id, move parsed, ev.is_end_stream()))
+                    }
+                },
+                H2EventKind.Data => {
+                    let idx = find_partial_resp_idx(self.pending, ev.stream_id)
+                    if idx >= 0 && ev.payload.len() > 0 {
+                        if let Some(view) = self.pending.get_mut(idx) {
+                            if view[0].body.len() + ev.payload.len() > MAX_H2_BODY_BYTES {
+                                return Err(H2Err.FrameTooLarge)
+                            }
+                            view[0].body.append(ev.payload.as_slice()) catch {
+                                return Err(H2Err.OutOfMemory)
+                            }
+                        }
+                    }
+                },
+                H2EventKind.StreamEnd => {
+                    let idx = find_partial_resp_idx(self.pending, ev.stream_id)
+                    if idx >= 0 {
+                        if let Some(view) = self.pending.get_mut(idx) {
+                            view[0].done = true
+                        }
+                    }
+                },
+                H2EventKind.StreamReset => {
+                    if ev.stream_id == target_stream_id {
+                        let idx = find_partial_resp_idx(self.pending, ev.stream_id)
+                        if idx >= 0 { let _ = self.pending.swap_remove(idx) }
+                        return Err(H2Err.StreamReset(ev.stream_id, ev.flags_or_err))
+                    }
+                    let idx = find_partial_resp_idx(self.pending, ev.stream_id)
+                    if idx >= 0 {
+                        if let Some(view) = self.pending.get_mut(idx) {
+                            view[0].reset = true
+                            view[0].reset_code = ev.flags_or_err
+                        }
+                    }
+                },
+                H2EventKind.Goaway => {
+                    if target_stream_id > ev.stream_id {
+                        return Err(H2Err.Goaway(ev.stream_id, ev.flags_or_err))
+                    }
+                },
+                H2EventKind.Closed => {
+                    return Err(H2Err.Closed)
+                },
+                _ => {},
+            }
+        }
+        return Err(H2Err.Closed)
+    }
+
+    pub fn is_closed(self) -> bool {
+        if self.raw == 0 { return true }
+        return unsafe { kova_web_h2_conn_is_closed(raw_ptr(self.raw)) } != 0
+    }
+
+    pub fn alpn(self) -> String {
+        return alpn_raw(self.raw)
+    }
+
+    pub fn close(move self) -> void {}
+}
+
+/// Move-only RAII HTTP/2 server connection.
+@unique
+pub struct H2ServerConn {
+    raw: i64,
+}
+
+impl Drop for H2ServerConn {
+    fn drop(move self) -> void {
+        if self.raw != 0 {
+            unsafe { kova_web_h2_conn_destroy(raw_ptr(self.raw)) }
+        }
+    }
+}
+
+@unique
+struct PartialH2Req {
+    stream_id: i32,
+    method: String,
+    scheme: String,
+    authority: String,
+    path: String,
+    headers: Vec[H2Header],
+    body: Bytes,
+}
+
+impl Drop for PartialH2Req {
+    fn drop(move self) -> void {
+        let PartialH2Req {
+            stream_id: _, method: _, scheme: _, authority: _, path: _, headers: _, body: _,
+        } = move self
+    }
+}
+
+fn find_partial_idx(pending: Vec[PartialH2Req], sid: i32) -> i64 {
+    let mut i: i64 = 0
+    while i < pending.len() {
+        if let Some(view) = pending.get(i) {
+            if view[0].stream_id == sid {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn build_h2_request_empty(stream_id: i32, move parsed: Vec[H2Header]) -> H2Request {
+    return build_h2_request_from_headers(stream_id, move parsed, Bytes.new())
+}
+
+fn build_h2_request_from_headers(stream_id: i32, move parsed: Vec[H2Header], move body: Bytes) -> H2Request {
+    let mut method = ""
+    let mut scheme = "http"
+    let mut authority = ""
+    let mut path = "/"
+    let mut headers = Vec[H2Header].new()
+    let mut i: i64 = 0
+    while i < parsed.len() {
+        let h = parsed.index_get(i)
+        if h.name == ":method" {
+            method = h.value
+        } else if h.name == ":scheme" {
+            scheme = h.value
+        } else if h.name == ":authority" {
+            authority = h.value
+        } else if h.name == ":path" {
+            path = h.value
+        } else {
+            headers.push(h)
+        }
+        i += 1
+    }
+    return H2Request {
+        stream_id: stream_id,
+        method: method,
+        scheme: scheme,
+        authority: authority,
+        path: path,
+        headers: move headers,
+        body: move body,
+    }
+}
+
+fn dispatch_pending_h2_req(
+    mut conn: H2ServerConn,
+    mut pending: Vec[PartialH2Req],
+    idx: i64,
+    router: Router,
+    proto: String,
+) -> Result[bool, H2Err] {
+    if let Some(move part) = pending.swap_remove(idx) {
+        let PartialH2Req { stream_id, method, scheme, authority, path, headers, body } = move part
+        let req = H2Request {
+            stream_id: stream_id,
+            method: method,
+            scheme: scheme,
+            authority: authority,
+            path: path,
+            headers: move headers,
+            body: move body,
+        }
+        let ctx = req.to_ctx(proto)
+        let resp = router.handle_ctx(ctx)
+        conn.respond_web(stream_id, resp)?
+        return Ok(true)
+    }
+    return Ok(false)
+}
+
+impl H2ServerConn {
+    /// Creates an in-memory sans-IO HTTP/2 server connection.
+    pub fn new_sansio(config: H2Config) -> Result[H2ServerConn, H2Err] {
+        let cert_b = cstr_or_invalid(config.cert_file)?
+        let key_b = cstr_or_invalid(config.key_file)?
+        let ca_b = cstr_or_invalid(config.ca_file)?
+        let raw_cfg = RawH2Config {
+            max_concurrent_streams: config.max_concurrent_streams,
+            initial_window_size: config.initial_window_size,
+            initial_conn_window_size: config.initial_conn_window_size,
+            max_frame_size: config.max_frame_size,
+            max_header_list_size: config.max_header_list_size,
+            reserved: 0,
+            idle_timeout_ms: config.idle_timeout_ms,
+            request_timeout_ms: config.request_timeout_ms,
+            insecure_skip_verify: if config.insecure_skip_verify { 1 } else { 0 },
+            reserved2: 0,
+            cert_file: cstr_ptr(cert_b),
+            key_file: cstr_ptr(key_b),
+            ca_file: cstr_ptr(ca_b),
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe { kova_web_h2_conn_new_server(&raw_cfg, err.as_mut_ptr()) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h2_err(err.get()))
+        }
+        return Ok(H2ServerConn { raw: addr })
+    }
+
+    pub fn feed(mut self, data: []u8) -> Result[i64, H2Err] {
+        return feed_raw(self.raw, data)
+    }
+
+    pub fn drain(mut self, max_bytes: i64) -> Result[Bytes, H2Err] {
+        return drain_raw(self.raw, max_bytes)
+    }
+
+    pub fn pump(mut self, timeout_ms: i64) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_conn_pump(raw_ptr(self.raw), timeout_ms) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn poll_event(mut self, timeout_ms: i64) -> Result[H2Event, H2Err] {
+        return poll_event_raw(self.raw, timeout_ms)
+    }
+
+    pub fn submit_response(
+        mut self,
+        stream_id: i32,
+        status: u16,
+        headers: []H2Header,
+        body: []u8,
+        end_stream: bool,
+    ) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let hdr_block = encode_response_headers(status, headers)?
+        let rc = unsafe {
+            kova_web_h2_submit_response(
+                raw_ptr(self.raw),
+                stream_id,
+                hdr_block.as_slice().as_ptr(),
+                builtin.lossy_to[usize](hdr_block.len()),
+                slice_ptr(body),
+                builtin.lossy_to[usize](body.len()),
+                if end_stream { 1 } else { 0 },
+            )
+        }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn send_data(mut self, stream_id: i32, data: []u8, end_stream: bool) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe {
+            kova_web_h2_submit_data(
+                raw_ptr(self.raw),
+                stream_id,
+                slice_ptr(data),
+                builtin.lossy_to[usize](data.len()),
+                if end_stream { 1 } else { 0 },
+            )
+        }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn reset_stream(mut self, stream_id: i32, error_code: u32) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_reset_stream(raw_ptr(self.raw), stream_id, error_code) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn goaway(mut self, last_stream_id: i32, error_code: u32, debug: []u8) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe {
+            kova_web_h2_goaway(
+                raw_ptr(self.raw),
+                last_stream_id,
+                error_code,
+                slice_ptr(debug),
+                builtin.lossy_to[usize](debug.len()),
+            )
+        }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn ping(mut self, opaque_data: u64) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_ping(raw_ptr(self.raw), opaque_data) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn consume_window(mut self, stream_id: i32, bytes: u32) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let rc = unsafe { kova_web_h2_consume_window(raw_ptr(self.raw), stream_id, bytes) }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    pub fn flow_window(self, stream_id: i32) -> Result[H2FlowWindow, H2Err] {
+        return get_windows_raw(self.raw, stream_id)
+    }
+
+    /// Converts and submits a high-level `web.Response` on the given HTTP/2 stream.
+    pub fn respond_web(mut self, stream_id: i32, resp: Response) -> Result[void, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let hdr_block = encode_web_response_headers(resp)?
+        let wire = resp.into_http_response()
+        let rc = unsafe {
+            kova_web_h2_submit_response(
+                raw_ptr(self.raw),
+                stream_id,
+                hdr_block.as_slice().as_ptr(),
+                builtin.lossy_to[usize](hdr_block.len()),
+                slice_ptr(wire.body.as_slice()),
+                builtin.lossy_to[usize](wire.body.len()),
+                1,
+            )
+        }
+        if rc != ABI_OK { return Err(map_h2_err(rc)) }
+        return Ok(void)
+    }
+
+    /// Dispatches multiplexed HTTP/2 requests on this connection through `router`
+    /// until the peer closes, sends GOAWAY, or `max_requests` have been served
+    /// (`max_requests <= 0` serves until close).
+    pub fn serve_router(mut self, router: Router, max_requests: i64, timeout_ms: i64) -> Result[i64, H2Err] {
+        let mut pending = Vec[PartialH2Req].new()
+        let mut served: i64 = 0
+        let proto = self.alpn()
+
+        while max_requests <= 0 || served < max_requests {
+            let ev = self.poll_event(timeout_ms) catch err {
+                match err {
+                    H2Err.Closed => { break },
+                    H2Err.TimedOut => {
+                        if served > 0 { break }
+                        return Err(err)
+                    },
+                    _ => { return Err(err) },
+                }
+            }
+            match ev.kind {
+                H2EventKind.Headers => {
+                    let existing = find_partial_idx(pending, ev.stream_id)
+                    if existing >= 0 {
+                        // Trailing HEADERS frame on an already-started request stream
+                        if ev.is_end_stream() {
+                            if dispatch_pending_h2_req(mut self, mut pending, existing, router, proto)? {
+                                served += 1
+                            }
+                        }
+                    } else {
+                        let parsed = ev.decode_headers()?
+                        let req = build_h2_request_empty(ev.stream_id, move parsed)
+                        if ev.is_end_stream() {
+                            let ctx = req.to_ctx(proto)
+                            let resp = router.handle_ctx(ctx)
+                            self.respond_web(ev.stream_id, resp)?
+                            served += 1
+                        } else {
+                            let H2Request { stream_id, method, scheme, authority, path, headers, body } = move req
+                            pending.push(PartialH2Req {
+                                stream_id: stream_id,
+                                method: method,
+                                scheme: scheme,
+                                authority: authority,
+                                path: path,
+                                headers: move headers,
+                                body: move body,
+                            })
+                        }
+                    }
+                },
+                H2EventKind.Data => {
+                    let idx = find_partial_idx(pending, ev.stream_id)
+                    if idx >= 0 && ev.payload.len() > 0 {
+                        let mut exceeded = false
+                        if let Some(view) = pending.get_mut(idx) {
+                            if view[0].body.len() + ev.payload.len() > MAX_H2_BODY_BYTES {
+                                exceeded = true
+                            } else {
+                                view[0].body.append(ev.payload.as_slice()) catch { return Err(H2Err.OutOfMemory) }
+                            }
+                        }
+                        if exceeded {
+                            let _ = pending.swap_remove(idx)
+                            let _ = self.reset_stream(ev.stream_id, H2_ERR_ENHANCE_YOUR_CALM)
+                        }
+                    }
+                },
+                H2EventKind.StreamEnd => {
+                    let idx = find_partial_idx(pending, ev.stream_id)
+                    if idx >= 0 {
+                        if dispatch_pending_h2_req(mut self, mut pending, idx, router, proto)? {
+                            served += 1
+                        }
+                    }
+                },
+                H2EventKind.StreamReset => {
+                    let idx = find_partial_idx(pending, ev.stream_id)
+                    if idx >= 0 {
+                        let _ = pending.swap_remove(idx)
+                    }
+                },
+                H2EventKind.Closed => { break },
+                H2EventKind.None => {
+                    if timeout_ms == 0 || self.is_closed() { break }
+                },
+                _ => {},
+            }
+        }
+        return Ok(served)
+    }
+
+    pub fn is_closed(self) -> bool {
+        if self.raw == 0 { return true }
+        return unsafe { kova_web_h2_conn_is_closed(raw_ptr(self.raw)) } != 0
+    }
+
+    pub fn alpn(self) -> String {
+        return alpn_raw(self.raw)
+    }
+
+    pub fn close(move self) -> void {}
+}
+
+/// Move-only RAII HTTP/2 TCP/TLS server listener.
+@unique
+pub struct H2Listener {
+    raw: i64,
+}
+
+impl Drop for H2Listener {
+    fn drop(move self) -> void {
+        if self.raw != 0 {
+            unsafe { kova_web_h2_listener_destroy(raw_ptr(self.raw)) }
+        }
+    }
+}
+
+impl H2Listener {
+    /// Binds a cleartext HTTP/2 (`h2c`) TCP listener.
+    pub fn bind_h2c(host: String, port: u16, config: H2Config) -> Result[H2Listener, H2Err] {
+        return H2Listener.bind_impl(host, port, false, config)
+    }
+
+    /// Binds a TLS ALPN `"h2"` TCP listener using `config.cert_file` and `config.key_file`.
+    pub fn bind_tls(host: String, port: u16, config: H2Config) -> Result[H2Listener, H2Err] {
+        return H2Listener.bind_impl(host, port, true, config)
+    }
+
+    fn bind_impl(host: String, port: u16, use_tls: bool, config: H2Config) -> Result[H2Listener, H2Err] {
+        let host_b = cstr_or_invalid(host)?
+        let cert_b = cstr_or_invalid(config.cert_file)?
+        let key_b = cstr_or_invalid(config.key_file)?
+        let ca_b = cstr_or_invalid(config.ca_file)?
+        let raw_cfg = RawH2Config {
+            max_concurrent_streams: config.max_concurrent_streams,
+            initial_window_size: config.initial_window_size,
+            initial_conn_window_size: config.initial_conn_window_size,
+            max_frame_size: config.max_frame_size,
+            max_header_list_size: config.max_header_list_size,
+            reserved: 0,
+            idle_timeout_ms: config.idle_timeout_ms,
+            request_timeout_ms: config.request_timeout_ms,
+            insecure_skip_verify: if config.insecure_skip_verify { 1 } else { 0 },
+            reserved2: 0,
+            cert_file: cstr_ptr(cert_b),
+            key_file: cstr_ptr(key_b),
+            ca_file: cstr_ptr(ca_b),
+        }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe {
+            kova_web_h2_listener_bind(
+                cstr_ptr(host_b),
+                port,
+                if use_tls { 1 } else { 0 },
+                &raw_cfg,
+                err.as_mut_ptr(),
+            )
+        }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h2_err(err.get()))
+        }
+        return Ok(H2Listener { raw: addr })
+    }
+
+    pub fn local_port(self) -> u16 {
+        if self.raw == 0 { return 0 }
+        return unsafe { kova_web_h2_listener_local_port(raw_ptr(self.raw)) }
+    }
+
+    pub fn accept(mut self, timeout_ms: i64) -> Result[H2ServerConn, H2Err] {
+        if self.raw == 0 { return Err(H2Err.Closed) }
+        let mut err = OutPtr[i32].new(0)
+        let p = unsafe { kova_web_h2_listener_accept(raw_ptr(self.raw), timeout_ms, err.as_mut_ptr()) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        if addr == 0 {
+            return Err(map_h2_err(err.get()))
+        }
+        return Ok(H2ServerConn { raw: addr })
+    }
+
+    pub fn close(move self) -> void {}
+}
+
+/// Bridges `web.TlsConfig.with_h2(...)` (`std.tls.TlsStream`) directly into the
+/// sans-IO HTTP/2 server engine and dispatches all multiplexed streams through `router`.
+pub fn serve_h2_tls_stream(mut stream: TlsStream, router: Router, config: H2Config) -> Result[i64, H2Err] {
+    let mut conn = H2ServerConn.new_sansio(config)?
+    let mut pending = Vec[PartialH2Req].new()
+    let mut served: i64 = 0
+    let mut read_buf = Bytes.try_with_capacity(16384) catch { return Err(H2Err.OutOfMemory) }
+    let mut peer_closed = false
+
+    while !peer_closed {
+        while true {
+            let out = conn.drain(16384)?
+            if out.is_empty() { break }
+            write_all(mut stream, out.as_slice()) catch { return Err(H2Err.IoFailed) }
+        }
+
+        while true {
+            let ev = conn.poll_event(0)?
+            match ev.kind {
+                H2EventKind.None => { break },
+                H2EventKind.Headers => {
+                    let existing = find_partial_idx(pending, ev.stream_id)
+                    if existing >= 0 {
+                        if ev.is_end_stream() {
+                            if dispatch_pending_h2_req(mut conn, mut pending, existing, router, "h2")? {
+                                served += 1
+                            }
+                        }
+                    } else {
+                        let parsed = ev.decode_headers()?
+                        let req = build_h2_request_empty(ev.stream_id, move parsed)
+                        if ev.is_end_stream() {
+                            let ctx = req.to_ctx("h2")
+                            let resp = router.handle_ctx(ctx)
+                            conn.respond_web(ev.stream_id, resp)?
+                            served += 1
+                        } else {
+                            let H2Request { stream_id, method, scheme, authority, path, headers, body } = move req
+                            pending.push(PartialH2Req {
+                                stream_id: stream_id,
+                                method: method,
+                                scheme: scheme,
+                                authority: authority,
+                                path: path,
+                                headers: move headers,
+                                body: move body,
+                            })
+                        }
+                    }
+                },
+                H2EventKind.Data => {
+                    let idx = find_partial_idx(pending, ev.stream_id)
+                    if idx >= 0 && ev.payload.len() > 0 {
+                        let mut exceeded = false
+                        if let Some(view) = pending.get_mut(idx) {
+                            if view[0].body.len() + ev.payload.len() > MAX_H2_BODY_BYTES {
+                                exceeded = true
+                            } else {
+                                view[0].body.append(ev.payload.as_slice()) catch { return Err(H2Err.OutOfMemory) }
+                            }
+                        }
+                        if exceeded {
+                            let _ = pending.swap_remove(idx)
+                            let _ = conn.reset_stream(ev.stream_id, H2_ERR_ENHANCE_YOUR_CALM)
+                        }
+                    }
+                },
+                H2EventKind.StreamEnd => {
+                    let idx = find_partial_idx(pending, ev.stream_id)
+                    if idx >= 0 {
+                        if dispatch_pending_h2_req(mut conn, mut pending, idx, router, "h2")? {
+                            served += 1
+                        }
+                    }
+                },
+                H2EventKind.StreamReset => {
+                    let idx = find_partial_idx(pending, ev.stream_id)
+                    if idx >= 0 {
+                        let _ = pending.swap_remove(idx)
+                    }
+                },
+                H2EventKind.Closed => {
+                    peer_closed = true
+                    break
+                },
+                _ => {},
+            }
+        }
+
+        // Always flush queued frames (including GOAWAY / final responses) before exiting.
+        while true {
+            let out = conn.drain(16384)?
+            if out.is_empty() { break }
+            write_all(mut stream, out.as_slice()) catch { return Err(H2Err.IoFailed) }
+        }
+        if peer_closed || conn.is_closed() { break }
+
+        read_buf.set_len(16384)
+        let n = stream.read(read_buf.as_mut_slice()) catch { break }
+        if n == 0 { break }
+        read_buf.set_len(builtin.lossy_to[i64](n))
+        let _ = conn.feed(read_buf.as_slice())?
+    }
+    return Ok(served)
+}

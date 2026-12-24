@@ -1,0 +1,15 @@
+//! Backend-agnostic transport umbrella module (`web.transport`).
+//!
+//! Submodules:
+//! - `web.transport.h2`: HTTP/2 multiplexed streams, flow control, GOAWAY, `Router` bridge
+//! - `web.transport.quic`: QUIC endpoints, connections, bidi/uni streams, datagrams
+//! - `web.transport.h3`: HTTP/3 QPACK framing, client/server over QUIC, `Router` & `Alt-Svc`
+
+package web.transport
+
+extern "C" fn kova_web_transport_abi_version() -> u32
+
+/// Returns the private transport ABI version negotiated at link time.
+pub fn transport_abi_version() -> u32 {
+    return unsafe { kova_web_transport_abi_version() }
+}

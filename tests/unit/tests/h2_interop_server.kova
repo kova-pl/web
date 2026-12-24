@@ -1,0 +1,73 @@
+package h2_interop_server
+
+import std.fmt.{fmt_i64}
+import std.io.{println}
+import std.process.{env_get}
+import std.text.{parse_i64}
+import std.tls.{TlsStream}
+import web.{Ctx, RequestId, Response, Router, TlsConfig, WebServer}
+import web.transport.h2.{H2Config, H2Listener, serve_h2_tls_stream}
+import web.transport.h3.{alt_svc_middleware}
+
+extern "C" fn fflush(stream: i64) -> i32
+
+@io
+fn main() -> i64 {
+    let app = Router.new()
+    defer app.destroy()
+    let _ = app.use_middleware(RequestId.new())
+    let _ = app.use_middleware(alt_svc_middleware(4433, 3600))
+    let _ = app.get("/ping/:name", |ctx: Ctx| -> Response {
+        let name = ctx.param("name") ?? "world"
+        let proto = ctx.alpn() ?? "none"
+        return Response.ok_json("{\"hello\":\"" + name + "\",\"proto\":\"" + proto + "\"}")
+    })
+    let _ = app.post("/echo", |ctx: Ctx| -> Response {
+        let body = ctx.body_text(65536) catch { return Response.text(400, "bad") }
+        return Response.ok_text(body)
+    })
+
+    let mode = env_get("H2_MODE") ?? "h2c"
+    let port = parse_i64(env_get("H2_PORT") ?? "0") ?? 0
+    let max_conns = parse_i64(env_get("H2_MAX_CONNS") ?? "1") ?? 1
+    let max_reqs = parse_i64(env_get("H2_MAX_REQS") ?? "2") ?? 2
+
+    if mode == "webserver_tls" {
+        let cert = env_get("H2_CERT") ?? ""
+        let key = env_get("H2_KEY") ?? ""
+        let h2_cfg = H2Config.default()
+        let tls = TlsConfig.new(cert, key).with_h2(|stream: TlsStream| -> void {
+            let _ = serve_h2_tls_stream(stream, app, h2_cfg)
+        })
+        let server = WebServer.new(app)
+            .bind("127.0.0.1", builtin.truncate[u16](port))
+            .with_tls(tls)
+            .on_ready(|_h: String, p: u16| -> void {
+                println("READY:" + fmt_i64(builtin.to[i64](p)))
+                let _ = unsafe { fflush(0) }
+            })
+        server.serve() catch { return 1 }
+        return 0
+    }
+
+    let mut cfg = H2Config.default().with_request_timeout_ms(5000)
+    if mode == "tls" {
+        cfg = cfg.with_tls_cert(env_get("H2_CERT") ?? "", env_get("H2_KEY") ?? "")
+    }
+    let mut listener = if mode == "tls" {
+        H2Listener.bind_tls("127.0.0.1", builtin.truncate[u16](port), cfg) catch { return 1 }
+    } else {
+        H2Listener.bind_h2c("127.0.0.1", builtin.truncate[u16](port), cfg) catch { return 1 }
+    }
+    println("READY:" + fmt_i64(builtin.to[i64](listener.local_port())))
+    let _ = unsafe { fflush(0) }
+
+    let mut c: i64 = 0
+    while c < max_conns {
+        let mut conn = listener.accept(8000) catch { return 2 }
+        let _ = conn.serve_router(app, max_reqs, 5000) catch { return 3 }
+        let _ = conn.pump(150)
+        c += 1
+    }
+    return 0
+}

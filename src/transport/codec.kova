@@ -1,0 +1,183 @@
+//! Internal binary header block and C-string encoding helpers for transport modules.
+
+package web.transport.codec
+
+import std.bytes.{Bytes}
+import std.mem.{Le32}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64}
+
+/// Converts a Kova `String` into a NUL-terminated `Bytes` buffer for C ABI calls.
+/// Returns `Some(empty)` for empty strings, or `None` if `text` contains an
+/// interior NUL byte or allocation fails.
+pub fn try_to_cstr(text: String) -> Option[Bytes] {
+    if text == "" {
+        return Some(Bytes.new())
+    }
+    let size = byte_len(text)
+    let mut i: i64 = 0
+    while i < size {
+        if byte_at(text, i) == 0 {
+            return None
+        }
+        i += 1
+    }
+    let mut buf = Bytes.try_with_capacity(size + 1) catch { return None }
+    buf.append_str(text) catch { return None }
+    buf.push_byte(0) catch { return None }
+    return Some(move buf)
+}
+
+/// Converts a Kova `String` into a NUL-terminated `Bytes` buffer for C ABI calls.
+/// Returns an empty `Bytes` buffer for empty strings, interior NUL bytes, or OOM.
+pub fn to_cstr(text: String) -> Bytes {
+    return try_to_cstr(text) ?? Bytes.new()
+}
+
+/// Returns a raw `*const u8` pointer for a NUL-terminated `Bytes` buffer, or NULL if empty.
+pub fn cstr_ptr(buf: Bytes) -> *const u8 {
+    if buf.is_empty() {
+        return unsafe { ptr.from_addr[*const u8](0) }
+    }
+    return buf.as_slice().as_ptr()
+}
+
+/// Returns a raw `*const u8` pointer for a borrowed byte slice, or NULL if empty.
+pub fn slice_ptr(data: []u8) -> *const u8 {
+    if data.len() == 0 {
+        return unsafe { ptr.from_addr[*const u8](0) }
+    }
+    return data.as_ptr()
+}
+
+/// Appends one `[u32_le name_len][name][u32_le value_len][value]` entry to a header block.
+pub fn append_header_pair(mut out: Bytes, name: String, value: String) -> bool {
+    let nlen = byte_len(name)
+    let vlen = byte_len(value)
+    if nlen < 0 || vlen < 0 {
+        return false
+    }
+    let nb = Le32.new(builtin.truncate[u32](nlen)).to_bytes()
+    out.append(nb[0..4]) catch { return false }
+    if nlen > 0 {
+        out.append_str(name) catch { return false }
+    }
+    let vb = Le32.new(builtin.truncate[u32](vlen)).to_bytes()
+    out.append(vb[0..4]) catch { return false }
+    if vlen > 0 {
+        out.append_str(value) catch { return false }
+    }
+    return true
+}
+
+/// Reads an unsigned 32-bit little-endian integer from `data` at byte offset `pos`.
+pub fn read_u32_le(data: []u8, pos: i64) -> u32 {
+    let b0 = builtin.to[u32](data[pos])
+    let b1 = builtin.to[u32](data[pos + 1])
+    let b2 = builtin.to[u32](data[pos + 2])
+    let b3 = builtin.to[u32](data[pos + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Lowercases ASCII uppercase letters (`A`-`Z`) for HTTP/2 and HTTP/3 header names.
+pub fn ascii_lower(text: String) -> String {
+    let size = byte_len(text)
+    if size == 0 {
+        return ""
+    }
+    let mut needs = false
+    let mut i: i64 = 0
+    while i < size {
+        let ch = byte_at(text, i)
+        if ch >= 65 && ch <= 90 {
+            needs = true
+            break
+        }
+        i += 1
+    }
+    if !needs {
+        return text
+    }
+    let mut out = Bytes.try_with_capacity(size) catch { return text }
+    i = 0
+    while i < size {
+        let ch = byte_at(text, i)
+        let lowered = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        out.push_byte(builtin.truncate[u8](lowered)) catch { return text }
+        i += 1
+    }
+    return out.to_str() catch { text }
+}
+
+/// Case-insensitive ASCII equality check.
+pub fn same_ascii_ci(left: String, right: String) -> bool {
+    let size = byte_len(left)
+    if size != byte_len(right) {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < size {
+        let a = byte_at(left, i)
+        let b = byte_at(right, i)
+        let fa = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let fb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if fa != fb {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Returns true if a lowercased HTTP/2 or HTTP/3 header name is forbidden as a
+/// connection-specific / hop-by-hop field or pseudo-header (RFC 9113 §8.2.2 / RFC 9114 §4.2).
+pub fn is_forbidden_h2_h3_header(lower_name: String) -> bool {
+    if lower_name == "" { return true }
+    if byte_at(lower_name, 0) == 58 { return true }
+    return lower_name == "connection" ||
+        lower_name == "keep-alive" ||
+        lower_name == "proxy-connection" ||
+        lower_name == "transfer-encoding" ||
+        lower_name == "upgrade" ||
+        lower_name == "te"
+}
+
+/// Splits an HTTP request target (`:path`) into `(path, query)`.
+pub fn split_path_query(target: String) -> (String, String) {
+    let size = byte_len(target)
+    if size == 0 {
+        return ("/", "")
+    }
+    let Some(qpos) = find_byte_offset(target, "?", 0) else {
+        return (target, "")
+    }
+    return (byte_slice(target, 0, qpos), byte_slice(target, qpos + 1, size))
+}
+
+/// Parses an HTTP status string (e.g. `"200"`) into a `u16`, returning `0` on failure.
+pub fn parse_status_u16(text: String) -> u16 {
+    let Some(n) = parse_i64(text) else { return 0 }
+    if n < 100 || n > 599 {
+        return 0
+    }
+    return builtin.truncate[u16](n)
+}
+
+/// Copies a slice of bytes into a UTF-8 `String` (empty string on invalid UTF-8).
+pub fn bytes_slice_to_string(data: []u8) -> String {
+    if data.len() == 0 {
+        return ""
+    }
+    let mut copy = Bytes.try_with_capacity(data.len()) catch { return "" }
+    copy.append(data) catch { return "" }
+    return copy.to_str() catch { "" }
+}
+
+/// Clones a byte slice into an owned `Bytes` buffer.
+pub fn clone_bytes(data: []u8) -> Bytes {
+    if data.len() == 0 {
+        return Bytes.new()
+    }
+    let mut out = Bytes.try_with_capacity(data.len()) catch { return Bytes.new() }
+    out.append(data) catch { return Bytes.new() }
+    return move out
+}

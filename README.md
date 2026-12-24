@@ -124,6 +124,21 @@ let server = WebServer.new(router).bind("127.0.0.1", 8443).with_tls(config)
 
 Omit `with_client_ca` for server-only TLS. Certificates load before the ready callback. `ctx.alpn()` returns the negotiated protocol or `None`. HTTP/1.1 is the default. Adding `with_h2(handler)` advertises `h2` first and passes that connection to the handler as a borrowed `std.tls.TlsStream`. The handler supplies HTTP/2 framing and routing. The TLS adapter uses the Kova 0.5 runtime ABI for client CA configuration and managed HTTP sockets. Recheck it when upgrading the compiler or stdlib.
 
+### HTTP/2, QUIC, and HTTP/3 transport (`web.transport.*`)
+
+Backend-agnostic, RAII (`@unique` + `Drop`) transport modules live under `src/transport/`:
+
+- **`web.transport.h2`**: `H2Config`, `H2Header`, `H2Request`, `H2Response`, `H2FlowWindow`, `H2ClientConn`, `H2ServerConn`, `H2Listener`, `H2Err`, multiplexed streams, flow control (`consume_window`, `flow_window`), `ping`, `goaway`, `reset_stream`, `serve_router`, and `serve_h2_tls_stream` (for `TlsConfig.with_h2(...)`).
+- **`web.transport.quic`**: `QuicConfig`, `QuicEndpoint`, `QuicConn`, `QuicStreamId`, `QuicStreamChunk`, `QuicErr`, bidirectional and unidirectional streams, stream reset / stop-sending, and unreliable datagrams over UDP.
+- **`web.transport.h3`**: `H3Config`, `H3Header`, `H3Request`, `H3Response`, `H3Client`, `H3Server`, `H3Err`, QPACK header compression, multiplexed request/response framing over QUIC, `serve_requests` router integration, and `alt_svc_middleware`.
+
+Build the native transport archive and run the full loopback, `curl --http2` interoperability, and `--sanitize=mem` verification suite:
+
+```bash
+python3 scripts/build_native.py
+python3 tests/verify_transport_h2_h3.py
+```
+
 ### Multipart uploads
 
 Call `ctx.multipart(MultipartLimits { max_parts: 8, max_part_bytes: 1048576, max_total_bytes: 4194304 })` once in the handler. Call `next_part()` for metadata, then `read_chunk()` until `None` for each part. Release each returned `Bytes` after processing it. Each chunk contains at most 8192 bytes. Part headers are capped at 16 KiB. Treat filenames as untrusted metadata. Map `TooLarge` and `TooManyParts` to 413 in the handler.
