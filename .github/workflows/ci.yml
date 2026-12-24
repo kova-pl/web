@@ -45,7 +45,7 @@ jobs:
         id: setup-kova
         uses: kova-pl/setup-kova@main
         with:
-          version: "0.0.0-nightly.202612240824"
+          version: "0.0.0-nightly.202612242142"
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build native H2/QUIC/H3 transport library and run C ABI tests
@@ -58,6 +58,7 @@ jobs:
           set -euo pipefail
           python3 tests/verify_web_e2e.py
           python3 tests/verify_web_protocols.py
+          (cd tests/unit && "$KOVA_BIN" test tests/router_audit_test.kova --sanitize=mem)
           (cd tests/unit && "$KOVA_BIN" test tests/prod_security_openapi_test.kova --sanitize=mem)
 
       - name: Run H2/QUIC/H3 loopback, curl interop, and memory sanitizer suite

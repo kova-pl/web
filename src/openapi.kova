@@ -181,7 +181,7 @@ impl OpenApiBuilder {
                     let bit = method_bit(e.method)
                     if e.method != HttpMethod.Connect && shapes[j] == shape {
                         if (mask & bit) == 0 {
-                            b.field_raw(to_lower(e.method.as_str()), operation(e.meta_info))
+                            b.field_raw(to_lower(e.method.as_str()), operation(app.route_meta_at(j)))
                             mask = mask | bit
                         } else {
                             conflicts.push(j)
@@ -197,7 +197,7 @@ impl OpenApiBuilder {
                         b.begin_object()
                         b.field_str("method", omitted.method.as_str())
                         b.field_str("pattern", omitted.pattern)
-                        b.field_raw("operation", operation(omitted.meta_info))
+                        b.field_raw("operation", operation(app.route_meta_at(conflicts[j])))
                         b.end_object()
                         j += 1
                     }

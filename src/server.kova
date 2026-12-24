@@ -71,10 +71,12 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
         let mut leases = Vec[PermitLease].new()
         defer leases.drop()
         let held = Some(unsafe { builtin.ptr_cast[*mut Vec[PermitLease]](&leases) })
+        let mut stream_ctx: Option[Ctx] = None
+        let stream_slot = Some(unsafe { builtin.ptr_cast[*mut Option[Ctx]](&stream_ctx) })
         let mut reuse = keep_alive && !upload
         let resp = if upload {
             let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
-                .with_alpn(alpn).with_upload(request.body, max_body_bytes)
+                .with_alpn(alpn).with_upload(request.body, max_body_bytes).with_stream_slot(stream_slot)
             if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
             if ctx.body_len() > max_body_bytes {
                 app.reject_oversized(ctx, held)
@@ -91,7 +93,7 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
                 // The reader may still contain an unread suffix.
                 reuse = false
                 let mut ctx = Ctx.test_request(request.method, request.path, request.query, request.headers, "")
-                    .with_alpn(alpn)
+                    .with_alpn(alpn).with_stream_slot(stream_slot)
                 if let Some(peer) = request.peer { ctx.peer_ip = peer.addr().to_string() }
                 ctx.raw_body_len = body.len()
                 ctx.body_is_utf8 = false
@@ -100,12 +102,14 @@ fn serve_connection(move incoming: HttpKeepAliveConn, app: Router, limits: HttpL
             } else {
                 let owned = HttpRequest { method: request.method, path: request.path, query: request.query,
                     headers: request.headers, body: move body, peer: request.peer }
-                app.dispatch(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn), held)
+                app.dispatch(Ctx.from_request(move owned, RouteParams.empty()).with_alpn(alpn).with_stream_slot(stream_slot), held)
             }
         }
 
         if let Some(action) = resp.stream {
-            serve_stream(move conn, action, resp, max_body_bytes)
+            if let Some(sctx) = stream_ctx {
+                serve_stream(move conn, action, sctx, resp, max_body_bytes)
+            }
             return
         }
         let mut wire_resp = resp.into_http_response()
