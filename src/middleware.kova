@@ -17,10 +17,11 @@ import std.rand.{Csprng}
 import std.sync.{PermitPool, PermitLease}
 import std.collections.{Vec}
 import std.task.{monotonic_now_ns}
-import std.text.{byte_len, parse_i64}
+import std.text.{byte_len, parse_i64, split, to_lower, trim}
 import std.time.{Duration, Instant}
 import static_files
 import context
+import router
 
 extern "C" fn fflush(stream: i64) -> i32
 
@@ -62,10 +63,15 @@ pub enum Endpoint {
     WebSocket(WsHandler),
     Events(SseHandler),
     Fallible(TryHandler),
+    Dispatch(Router),
 }
 
 impl Endpoint {
     fn run(self, ctx: Ctx) -> Response {
+        return self.run_with_leases(ctx, None)
+    }
+
+    fn run_with_leases(self, ctx: Ctx, leases: StreamLeases) -> Response {
         return match self {
             Endpoint.Document(body) => Response.ok_json(body),
             Endpoint.WebSocket(handler) => upgrade(ctx, handler),
@@ -73,6 +79,9 @@ impl Endpoint {
             Endpoint.Files(files) => files.serve(ctx, ctx.param("asset") ?? ""),
             Endpoint.Plain(handler) => handler(ctx),
             Endpoint.Fallible(handler) => handler(ctx) catch err { Response.error(err) },
+            Endpoint.Dispatch(r) => {
+                r.dispatch_matched(ctx, leases, None)
+            },
         }
     }
 }
@@ -84,6 +93,8 @@ type StreamLeases = Option[*mut Vec[PermitLease]]
 /// Continuation handle passed to each middleware to invoke the remainder of the pipeline.
 pub struct Next {
     leases: StreamLeases,
+    router: Router,
+    is_group: bool,
     fetch: fn(i64) -> Middleware,
     count: i64,
     index: i64,
@@ -95,17 +106,74 @@ impl Next {
     @io
     pub fn run(self, ctx: Ctx) -> Response {
         if self.index < self.count {
-            let mw = (self.fetch)(self.index)
+            let mw = if self.router.addr != 0 {
+                if self.is_group {
+                    self.router.group_mw_at(self.index)
+                } else {
+                    self.router.global_mw_at(self.index)
+                }
+            } else {
+                (self.fetch)(self.index)
+            }
             let remaining = Next {
                 leases: self.leases,
+                router: self.router,
+                is_group: self.is_group,
                 fetch: self.fetch,
                 count: self.count,
                 index: self.index + 1,
                 terminal: self.terminal,
             }
-            return mw.run(ctx, remaining)
+            return match mw {
+                Middleware.Custom(handler) => handler(ctx, remaining),
+                Middleware.Id(header_name) => {
+                    let mut id = ""
+                    if let Some(incoming) = ctx.header(header_name) {
+                        let n = byte_len(incoming)
+                        if n > 0 && n <= 128 && web_is_valid_header_value(incoming) {
+                            id = incoming
+                        }
+                    }
+                    if id == "" {
+                        id = Csprng.token_hex(8) catch { "req-" + fmt_i64(monotonic_now_ns()) }
+                    }
+                    let resp = remaining.run(ctx.with_request_id(id))
+                    resp.with_header_if_absent(header_name, id)
+                },
+                Middleware.Log(sink) => AccessLog.apply(ctx, remaining, sink),
+                Middleware.Recover(fallback) => {
+                    if byte_len(ctx.raw_method) == 0 || byte_len(ctx.raw_path) == 0 {
+                        fallback(ctx, WebError.BadRequest("malformed HTTP request"))
+                    } else {
+                        let resp = remaining.run(ctx)
+                        if resp.status < 100 || resp.status > 599 {
+                            fallback(ctx, WebError.Internal("handler returned invalid HTTP status"))
+                        } else {
+                            resp
+                        }
+                    }
+                },
+                Middleware.Limit(max_bytes) => BodyLimit.apply(ctx, remaining, max_bytes),
+                Middleware.CrossOrigin(config) => Cors.apply(ctx, remaining, config),
+                Middleware.Concurrent(pool) => ConcurrencyLimiter.apply(ctx, remaining, pool),
+                Middleware.Secure(config) => config.apply(ctx, remaining),
+                Middleware.Proxy(config) => config.apply(ctx, remaining),
+                Middleware.Csrf(config) => config.apply(ctx, remaining),
+                Middleware.Sessions(config) => config.apply(ctx, remaining),
+                Middleware.Bearer(config) => config.apply(ctx, remaining),
+                Middleware.Timed(budget_ns) => Timeout.apply(ctx, remaining, budget_ns),
+                Middleware.ResponseHeader(name, value) => remaining.run(ctx).with_header_if_absent(name, value),
+            }
         }
-        return self.terminal.run(ctx)
+        return match self.terminal {
+            Endpoint.Dispatch(r) => r.dispatch_matched(ctx, self.leases, None),
+            Endpoint.Plain(handler) => handler(ctx),
+            Endpoint.Fallible(handler) => handler(ctx) catch err { Response.error(err) },
+            Endpoint.Document(body) => Response.ok_json(body),
+            Endpoint.WebSocket(handler) => upgrade(ctx, handler),
+            Endpoint.Events(handler) => events(ctx, handler),
+            Endpoint.Files(files) => files.serve(ctx, ctx.param("asset") ?? ""),
+        }
     }
 }
 
@@ -118,6 +186,8 @@ pub fn run_indexed_pipeline(count: i64, fetch: fn(i64) -> Middleware, terminal: 
 fn run_pipeline(count: i64, fetch: fn(i64) -> Middleware, terminal: Endpoint, ctx: Ctx, leases: StreamLeases) -> Response {
     let entry = Next {
         leases: leases,
+        router: Router { base: 0, addr: 0 },
+        is_group: false,
         fetch: fetch,
         count: count,
         index: 0,
@@ -125,6 +195,8 @@ fn run_pipeline(count: i64, fetch: fn(i64) -> Middleware, terminal: Endpoint, ct
     }
     return entry.run(ctx)
 }
+
+fn noop_mw_fetch(_idx: i64) -> Middleware { return Middleware.Id("") }
 
 // ---------------------------------------------------------------------------
 // 1. RequestId middleware
@@ -268,14 +340,27 @@ impl BodyLimit {
                 "request body exceeds limit of " + fmt_i64(limit) + " bytes"
             ))
         }
-        if let Some(cl_raw) = ctx.header("content-length") {
-            if let Some(cl) = parse_i64(cl_raw) {
-                if cl > limit {
-                    return Response.error(WebError.PayloadTooLarge(
-                        "content-length exceeds limit of " + fmt_i64(limit) + " bytes"
-                    ))
-                }
+        let cl_values = ctx.headers("content-length")
+        defer cl_values.drop()
+        let mut seen_cl: i64 = -1
+        let mut i = 0
+        while i < cl_values.len() {
+            let Some(cl) = parse_i64(cl_values[i]) else {
+                return Response.error(WebError.BadRequest("invalid content-length header"))
             }
+            if cl < 0 {
+                return Response.error(WebError.BadRequest("negative content-length header"))
+            }
+            if seen_cl >= 0 && cl != seen_cl {
+                return Response.error(WebError.BadRequest("conflicting content-length headers"))
+            }
+            seen_cl = cl
+            i += 1
+        }
+        if seen_cl > limit {
+            return Response.error(WebError.PayloadTooLarge(
+                "content-length exceeds limit of " + fmt_i64(limit) + " bytes"
+            ))
         }
         return next.run(ctx.limit_upload(limit))
     }
@@ -338,6 +423,23 @@ impl CorsConfig {
     }
 }
 
+fn response_has_vary_origin(resp: Response) -> bool {
+    let values = resp.headers_all("vary")
+    defer values.drop()
+    let mut i = 0
+    while i < values.len() {
+        let mut items = split(to_lower(values[i]), ",")
+        while let Some(item) = items.next() {
+            let tok = trim(item.value)
+            if tok == "origin" || tok == "*" {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
 fn apply_cors_origin(config: CorsConfig, ctx: Ctx, resp: Response) -> Response {
     let origin_value = if config.allow_origin == "*" && config.allow_credentials {
         ctx.header("origin") ?? "*"
@@ -348,7 +450,7 @@ fn apply_cors_origin(config: CorsConfig, ctx: Ctx, resp: Response) -> Response {
     if config.allow_credentials {
         out = out.with_header("Access-Control-Allow-Credentials", "true")
     }
-    if config.allow_origin != "*" {
+    if (config.allow_origin != "*" || config.allow_credentials) && !response_has_vary_origin(out) {
         out = out.with_header("Vary", "Origin")
     }
     return out
@@ -482,27 +584,5 @@ impl Timeout {
             return Response.error(WebError.GatewayTimeout("request exceeded timeout deadline"))
         }
         return resp
-    }
-}
-
-
-impl Middleware {
-    fn run(self, ctx: Ctx, next: Next) -> Response {
-        return match self {
-            Middleware.Custom(handler) => handler(ctx, next),
-            Middleware.Id(header_name) => RequestId.apply(ctx, next, header_name),
-            Middleware.Log(sink) => AccessLog.apply(ctx, next, sink),
-            Middleware.Recover(fallback) => Recovery.apply(ctx, next, fallback),
-            Middleware.Limit(max_bytes) => BodyLimit.apply(ctx, next, max_bytes),
-            Middleware.CrossOrigin(config) => Cors.apply(ctx, next, config),
-            Middleware.Concurrent(pool) => ConcurrencyLimiter.apply(ctx, next, pool),
-            Middleware.Secure(config) => config.apply(ctx, next),
-            Middleware.Proxy(config) => config.apply(ctx, next),
-            Middleware.Csrf(config) => config.apply(ctx, next),
-            Middleware.Sessions(config) => config.apply(ctx, next),
-            Middleware.Bearer(config) => config.apply(ctx, next),
-            Middleware.Timed(budget_ns) => Timeout.apply(ctx, next, budget_ns),
-            Middleware.ResponseHeader(name, value) => next.run(ctx).with_header_if_absent(name, value),
-        }
     }
 }

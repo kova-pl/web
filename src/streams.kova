@@ -14,9 +14,33 @@ import context
 pub type WsHandler = fn(Ctx, WsConn) -> void
 pub type SseHandler = fn(Ctx, SseStream) -> void
 
-pub enum StreamAction {
-    WebSocket(Ctx, WsHandler),
-    Events(Ctx, SseHandler),
+fn stash_stream_ctx(ctx: Ctx) -> void {
+    if let Some(slot) = ctx.stream_slot {
+        let mut saved = ctx
+        saved.stream_slot = None
+        unsafe { *slot = Some(saved) }
+    }
+}
+
+/// Compact stream action (~56 bytes instead of embedding 576-byte Ctx inline in every Response).
+/// During live HTTP/1.1 serving, `Ctx` is stashed into the connection's stack-owned slot
+/// with zero heap allocation, zero leak risk, and zero double-free risk.
+pub struct StreamAction {
+    kind: i64,
+    ws: Option[WsHandler],
+    sse: Option[SseHandler],
+}
+
+impl StreamAction {
+    pub fn WebSocket(ctx: Ctx, handler: WsHandler) -> StreamAction {
+        stash_stream_ctx(ctx)
+        return StreamAction { kind: 1, ws: Some(handler), sse: None }
+    }
+
+    pub fn Events(ctx: Ctx, handler: SseHandler) -> StreamAction {
+        stash_stream_ctx(ctx)
+        return StreamAction { kind: 2, ws: None, sse: Some(handler) }
+    }
 }
 
 pub struct WsConn {
@@ -105,28 +129,27 @@ fn events(ctx: Ctx, handler: SseHandler) -> Response {
     }.with_header("Cache-Control", "no-cache")
 }
 
-fn serve_stream(move conn: HttpKeepAliveConn, action: StreamAction, resp: Response, limit: i64) -> void {
+fn serve_stream(move conn: HttpKeepAliveConn, action: StreamAction, ctx: Ctx, resp: Response, limit: i64) -> void {
     let mut wire = move conn
-    match action {
-        StreamAction.WebSocket(ctx, handler) => {
-            if resp.status != 101 { return }
-            let mut head = Bytes.from_str("HTTP/1.1 101 Switching Protocols\r\n" + resp.headers + "\r\n") catch { return }
-            defer head.drop()
-            write_buffer(mut wire, mut head) catch { return }
-            let mut socket = WsConn { wire: move wire, limit: limit }
-            handler(ctx, socket)
-        },
-        StreamAction.Events(ctx, handler) => {
-            // SseStream.open creates a fresh response without middleware headers.
-            let mut response = HttpResponse.sse("")
-            defer response.body.drop()
-            response.headers = resp.headers
-            let writer = wire.begin_chunked(mut response, false) catch { return }
-            // Kova 0.5 SseStream wraps a single private HttpBodyWriter.
-            let p = unsafe { builtin.ptr_cast[*mut SseStream](&writer) }
-            let mut stream = unsafe { *p }
-            handler(ctx, stream)
-            stream.finish() catch {}
-        },
+    if action.kind == 1 {
+        let Some(handler) = action.ws else { return }
+        if resp.status != 101 { return }
+        let mut head = Bytes.from_str("HTTP/1.1 101 Switching Protocols\r\n" + resp.headers + "\r\n") catch { return }
+        defer head.drop()
+        write_buffer(mut wire, mut head) catch { return }
+        let mut socket = WsConn { wire: move wire, limit: limit }
+        handler(ctx, socket)
+    } else if action.kind == 2 {
+        let Some(handler) = action.sse else { return }
+        // SseStream.open creates a fresh response without middleware headers.
+        let mut response = HttpResponse.sse("")
+        defer response.body.drop()
+        response.headers = resp.headers
+        let writer = wire.begin_chunked(mut response, false) catch { return }
+        // Kova 0.5 SseStream wraps a single private HttpBodyWriter.
+        let p = unsafe { builtin.ptr_cast[*mut SseStream](&writer) }
+        let mut stream = unsafe { *p }
+        handler(ctx, stream)
+        stream.finish() catch {}
     }
 }

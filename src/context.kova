@@ -16,9 +16,10 @@ import multipart
 import std.json.{JsonBuilder, JsonDecodeErr}
 import std.fmt.{fmt_i64}
 import std.http.types.{HttpMethod, HttpRequest, HttpResponse}
-import std.http.server.{header_value, parse_cookie}
+import std.collections.{Vec}
+import std.http.server.{header_values, parse_cookie}
 import std.task.{Local, monotonic_now_ns}
-import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_bool, parse_i64, starts_with, trim}
+import std.text.{byte_address, byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_bool, parse_i64, starts_with, trim}
 import std.validate.{Validate, ValidationErrors}
 
 const JSON_CONTENT_TYPE: String = "application/json; charset=utf-8"
@@ -172,36 +173,49 @@ pub struct Response {
     binary: Option[ByteString] = None,
 }
 
+@no_suspend
+fn ctx_load_u8(base: i64, offset: i64) -> i64 {
+    let p = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](base + offset)) }
+    return builtin.to[i64](unsafe { *p })
+}
+
+@no_suspend
 fn web_is_valid_header_name(name: String) -> bool {
     let size = byte_len(name)
     if size == 0 { return false }
+    let base = byte_address(name)
     let mut i = 0
     while i < size {
-        let ch = byte_at(name, i)
+        let ch = ctx_load_u8(base, i)
         if ch <= 32 || ch >= 127 || ch == 58 { return false }
         i += 1
     }
     return true
 }
 
+@no_suspend
 fn web_is_valid_header_value(value: String) -> bool {
     let size = byte_len(value)
+    let base = byte_address(value)
     let mut i = 0
     while i < size {
-        let ch = byte_at(value, i)
+        let ch = ctx_load_u8(base, i)
         if (ch < 32 && ch != 9) || ch == 127 { return false }
         i += 1
     }
     return true
 }
 
+@no_suspend
 fn web_same_ci(left: String, right: String) -> bool {
     let size = byte_len(left)
     if size != byte_len(right) { return false }
+    let lb = byte_address(left)
+    let rb = byte_address(right)
     let mut i = 0
     while i < size {
-        let a = byte_at(left, i)
-        let b = byte_at(right, i)
+        let a = ctx_load_u8(lb, i)
+        let b = ctx_load_u8(rb, i)
         let fa = if a >= 65 && a <= 90 { a + 32 } else { a }
         let fb = if b >= 65 && b <= 90 { b + 32 } else { b }
         if fa != fb { return false }
@@ -210,9 +224,76 @@ fn web_same_ci(left: String, right: String) -> bool {
     return true
 }
 
+@no_suspend
+fn web_same_ci_range(haystack: String, start: i64, end: i64, needle: String) -> bool {
+    let size = end - start
+    if size != byte_len(needle) { return false }
+    let hb = byte_address(haystack) + start
+    let nb = byte_address(needle)
+    let mut i = 0
+    while i < size {
+        let a = ctx_load_u8(hb, i)
+        let b = ctx_load_u8(nb, i)
+        let fa = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let fb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if fa != fb { return false }
+        i += 1
+    }
+    return true
+}
+
+@no_suspend
+fn web_same_range(haystack: String, start: i64, end: i64, needle: String) -> bool {
+    let size = end - start
+    if size != byte_len(needle) { return false }
+    let hb = byte_address(haystack) + start
+    let nb = byte_address(needle)
+    let mut i = 0
+    while i < size {
+        if ctx_load_u8(hb, i) != ctx_load_u8(nb, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+@no_suspend
+fn web_header_value_fast(headers: String, name: String) -> Option[String] {
+    let size = byte_len(headers)
+    if size == 0 { return None }
+    let nlen = byte_len(name)
+    if nlen == 0 { return None }
+    let mut pos = 0
+    while pos < size {
+        let end = find_byte_offset(headers, "\r\n", pos) ?? size
+        let colon = find_byte_offset(headers, ":", pos) ?? end
+        if colon < end && (colon - pos) == nlen && web_same_ci_range(headers, pos, colon, name) {
+            let mut vs = colon + 1
+            let mut ve = end
+            while vs < ve && (byte_at(headers, vs) == 32 || byte_at(headers, vs) == 9) {
+                vs += 1
+            }
+            while ve > vs && (byte_at(headers, ve - 1) == 32 || byte_at(headers, ve - 1) == 9) {
+                ve -= 1
+            }
+            return Some(byte_slice(headers, vs, ve))
+        }
+        pos = end + 2
+    }
+    return None
+}
+
+@no_suspend
 fn web_is_managed_header(name: String) -> bool {
-    return web_same_ci(name, "content-type") || web_same_ci(name, "content-length") ||
-        web_same_ci(name, "transfer-encoding") || web_same_ci(name, "connection")
+    let n = byte_len(name)
+    if n < 10 || n > 17 { return false }
+    let c0 = byte_at(name, 0)
+    if c0 == 99 || c0 == 67 {
+        return web_same_ci(name, "content-type") || web_same_ci(name, "content-length") || web_same_ci(name, "connection")
+    }
+    if c0 == 116 || c0 == 84 {
+        return web_same_ci(name, "transfer-encoding")
+    }
+    return false
 }
 
 impl Response {
@@ -285,18 +366,16 @@ impl Response {
         if !web_is_valid_header_name(name) || !web_is_valid_header_value(value) || web_is_managed_header(name) {
             return self
         }
-        return Response {
-            status: self.status,
-            content_type: self.content_type,
-            headers: self.headers + name + ": " + value + "\r\n",
-            body: self.body,
-            binary: self.binary,
-            stream: self.stream,
-        }
+        let mut next = self
+        next.headers = self.headers + name + ": " + value + "\r\n"
+        return next
     }
 
     /// Appends a header only if no header with the same name (case-insensitive) exists yet.
     pub fn with_header_if_absent(self, name: String, value: String) -> Response {
+        if byte_len(self.headers) == 0 && !web_same_ci(name, "content-type") {
+            return self.with_header(name, value)
+        }
         if self.header(name).is_some() {
             return self
         }
@@ -308,17 +387,36 @@ impl Response {
         if web_same_ci(name, "content-type") && self.content_type != "" {
             return Some(self.content_type)
         }
+        return web_header_value_fast(self.headers, name)
+    }
+
+    /// Case-insensitive lookup returning all values for a multi-value response header.
+    pub fn headers_all(self, name: String) -> Vec[String] {
+        let mut out = Vec[String].new()
+        if web_same_ci(name, "content-type") && self.content_type != "" {
+            out.push(self.content_type)
+        }
         let size = byte_len(self.headers)
+        let nlen = byte_len(name)
+        if nlen == 0 { return out }
         let mut pos = 0
         while pos < size {
             let end = find_byte_offset(self.headers, "\r\n", pos) ?? size
-            let Some(colon) = find_byte_offset(self.headers, ":", pos) else { return None }
-            if colon < end && web_same_ci(byte_slice(self.headers, pos, colon), name) {
-                return Some(trim(byte_slice(self.headers, colon + 1, end)))
+            let colon = find_byte_offset(self.headers, ":", pos) ?? end
+            if colon < end && (colon - pos) == nlen && web_same_ci_range(self.headers, pos, colon, name) {
+                let mut vs = colon + 1
+                let mut ve = end
+                while vs < ve && (byte_at(self.headers, vs) == 32 || byte_at(self.headers, vs) == 9) {
+                    vs += 1
+                }
+                while ve > vs && (byte_at(self.headers, ve - 1) == 32 || byte_at(self.headers, ve - 1) == 9) {
+                    ve -= 1
+                }
+                out.push(byte_slice(self.headers, vs, ve))
             }
             pos = end + 2
         }
-        return None
+        return out
     }
 
     /// Converts this `Response` into a `std.http.HttpResponse` ready for wire transmission.
@@ -374,37 +472,93 @@ fn kv_encoded_append(encoded: String, key: String, value: String) -> String {
 }
 
 /// Compact extracted route parameters supporting `:param`, `{param}`, `*wildcard`,
-/// and explicit `.push(k, v)` overrides (48 bytes total on stack).
+/// and explicit `.push(k, v)` overrides (packed inline spans, zero per-request allocation).
+@no_suspend
+fn pack_span(start: i64, end: i64) -> i64 {
+    return (start << 32) | (end & 4294967295)
+}
+
+@no_suspend
+fn span_start(packed: i64) -> i64 {
+    return packed >> 32
+}
+
+@no_suspend
+fn span_end(packed: i64) -> i64 {
+    return packed & 4294967295
+}
+
 pub struct RouteParams {
     pattern: String,
     path: String,
     extra: String,
+    // >= 0: pre-captured inline spans (0..4); -1: fallback to pattern scan
+    inline_count: i64 = -1,
+    kp0: i64 = 0,
+    vp0: i64 = 0,
+    kp1: i64 = 0,
+    vp1: i64 = 0,
+    kp2: i64 = 0,
+    vp2: i64 = 0,
+    kp3: i64 = 0,
+    vp3: i64 = 0,
 }
 
+@no_suspend
 fn ctx_seg_end(text: String, start: i64, size: i64) -> i64 {
     return find_byte_offset(text, "/", start) ?? size
 }
 
 impl RouteParams {
     pub fn empty() -> RouteParams {
-        return RouteParams { pattern: "", path: "", extra: "" }
+        return RouteParams { pattern: "", path: "", extra: "", inline_count: 0 }
     }
 
     pub fn from_match(pattern: String, path: String) -> RouteParams {
-        return RouteParams { pattern: pattern, path: path, extra: "" }
+        return RouteParams { pattern: pattern, path: path, extra: "", inline_count: -1 }
     }
 
-    pub fn push(self, key: String, value: String) -> RouteParams {
+    fn from_captured(pattern: String, path: String, count: i64,
+        kp0: i64, vp0: i64, kp1: i64, vp1: i64, kp2: i64, vp2: i64, kp3: i64, vp3: i64) -> RouteParams {
         return RouteParams {
-            pattern: self.pattern,
-            path: self.path,
-            extra: kv_encoded_append(self.extra, key, value),
+            pattern: pattern,
+            path: path,
+            extra: "",
+            inline_count: count,
+            kp0: kp0, vp0: vp0,
+            kp1: kp1, vp1: vp1,
+            kp2: kp2, vp2: vp2,
+            kp3: kp3, vp3: vp3,
         }
     }
 
+    pub fn push(self, key: String, value: String) -> RouteParams {
+        let mut next = self
+        next.extra = kv_encoded_append(self.extra, key, value)
+        return next
+    }
+
     pub fn get(self, name: String) -> Option[String] {
-        if let Some(val) = kv_encoded_get(self.extra, name) {
-            return Some(val)
+        if byte_len(self.extra) > 0 {
+            if let Some(val) = kv_encoded_get(self.extra, name) {
+                return Some(val)
+            }
+        }
+        if self.inline_count >= 0 {
+            if self.inline_count == 0 { return None }
+            if self.inline_count >= 1 && web_same_range(self.pattern, span_start(self.kp0), span_end(self.kp0), name) {
+                return Some(byte_slice(self.path, span_start(self.vp0), span_end(self.vp0)))
+            }
+            if self.inline_count >= 2 && web_same_range(self.pattern, span_start(self.kp1), span_end(self.kp1), name) {
+                return Some(byte_slice(self.path, span_start(self.vp1), span_end(self.vp1)))
+            }
+            if self.inline_count >= 3 && web_same_range(self.pattern, span_start(self.kp2), span_end(self.kp2), name) {
+                return Some(byte_slice(self.path, span_start(self.vp2), span_end(self.vp2)))
+            }
+            if self.inline_count >= 4 && web_same_range(self.pattern, span_start(self.kp3), span_end(self.kp3), name) {
+                return Some(byte_slice(self.path, span_start(self.vp3), span_end(self.vp3)))
+            }
+            return None
         }
         if self.pattern == "" || self.pattern == "*" || name == "" || !starts_with(self.pattern, "/") || !starts_with(self.path, "/") {
             return None
@@ -419,17 +573,17 @@ impl RouteParams {
             let seg_len = p_end - p
             let first = if seg_len > 0 { byte_at(self.pattern, p) } else { 0 }
             if first == 42 && seg_len > 1 {
-                if byte_slice(self.pattern, p + 1, p_end) == name {
+                if web_same_range(self.pattern, p + 1, p_end, name) {
                     return Some(byte_slice(self.path, a, path_len))
                 }
                 return None
             }
             if first == 58 && seg_len > 1 {
-                if byte_slice(self.pattern, p + 1, p_end) == name {
+                if web_same_range(self.pattern, p + 1, p_end, name) {
                     return Some(byte_slice(self.path, a, a_end))
                 }
             } else if first == 123 && seg_len >= 3 && byte_at(self.pattern, p_end - 1) == 125 {
-                if byte_slice(self.pattern, p + 1, p_end - 1) == name {
+                if web_same_range(self.pattern, p + 1, p_end - 1, name) {
                     return Some(byte_slice(self.path, a, a_end))
                 }
             }
@@ -458,10 +612,20 @@ fn decode_query_component(text: String) -> Option[String] {
 }
 
 fn decode_component(text: String, plus_is_space: bool) -> Option[String] {
-    if !contains(text, "%") && !contains(text, "+") {
+    let size = byte_len(text)
+    let mut needs_decode = false
+    let mut scan = 0
+    while scan < size {
+        let ch = byte_at(text, scan)
+        if ch == 0 { return None }
+        if ch == 37 || (plus_is_space && ch == 43) {
+            needs_decode = true
+        }
+        scan += 1
+    }
+    if !needs_decode {
         return Some(text)
     }
-    let size = byte_len(text)
     let mut out = Bytes.try_with_capacity(size) catch { return None }
     defer out.drop()
     let mut pos = 0
@@ -493,8 +657,21 @@ fn find_equals(text: String, start: i64, end: i64) -> i64 {
     return pos
 }
 
+fn range_has_query_escape(text: String, start: i64, end: i64) -> bool {
+    let mut i = start
+    while i < end {
+        let ch = byte_at(text, i)
+        if ch == 37 || ch == 43 || ch == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
 impl QueryMap {
     pub fn parse(raw_query: String) -> QueryMap {
+        if byte_len(raw_query) > 0 && byte_at(raw_query, 0) == 63 {
+            return QueryMap { raw: byte_slice(raw_query, 1, byte_len(raw_query)) }
+        }
         return QueryMap { raw: raw_query }
     }
 
@@ -504,17 +681,53 @@ impl QueryMap {
         while pos < size {
             let end = find_byte_offset(self.raw, "&", pos) ?? size
             let eq = find_equals(self.raw, pos, end)
-            if let Some(decoded_key) = decode_query_component(byte_slice(self.raw, pos, eq)) {
-                if decoded_key == key {
-                    if eq < end {
-                        return decode_query_component(byte_slice(self.raw, eq + 1, end))
-                    }
-                    return Some("")
+            let matched = if !range_has_query_escape(self.raw, pos, eq) {
+                web_same_range(self.raw, pos, eq, key)
+            } else {
+                match decode_query_component(byte_slice(self.raw, pos, eq)) {
+                    Some(decoded_key) => decoded_key == key,
+                    None => false,
                 }
+            }
+            if matched {
+                if eq < end {
+                    return decode_query_component(byte_slice(self.raw, eq + 1, end))
+                }
+                return Some("")
             }
             pos = end + 1
         }
         return None
+    }
+
+    /// Returns all URL-decoded values for a repeated query parameter (`?tag=a&tag=b`).
+    pub fn get_all(self, key: String) -> Vec[String] {
+        let mut out = Vec[String].new()
+        let size = byte_len(self.raw)
+        let mut pos = 0
+        while pos < size {
+            let end = find_byte_offset(self.raw, "&", pos) ?? size
+            let eq = find_equals(self.raw, pos, end)
+            let matched = if !range_has_query_escape(self.raw, pos, eq) {
+                web_same_range(self.raw, pos, eq, key)
+            } else {
+                match decode_query_component(byte_slice(self.raw, pos, eq)) {
+                    Some(decoded_key) => decoded_key == key,
+                    None => false,
+                }
+            }
+            if matched {
+                if eq < end {
+                    if let Some(val) = decode_query_component(byte_slice(self.raw, eq + 1, end)) {
+                        out.push(val)
+                    }
+                } else {
+                    out.push("")
+                }
+            }
+            pos = end + 1
+        }
+        return out
     }
 }
 
@@ -560,6 +773,7 @@ pub struct Ctx {
     pub started_ns: i64,
     pub deadline_ns: i64,
     state_bag: StateBag,
+    stream_slot: Option[*mut Option[Ctx]] = None,
 }
 
 /// Shared test timeline. Destroy once after all borrowers finish.
@@ -646,6 +860,11 @@ impl Ctx {
 
     pub fn with_alpn(mut self, protocol: String) -> Ctx {
         self.negotiated = protocol
+        return self
+    }
+
+    fn with_stream_slot(mut self, slot: Option[*mut Option[Ctx]]) -> Ctx {
+        self.stream_slot = slot
         return self
     }
 
@@ -774,9 +993,19 @@ impl Ctx {
         return Ok(Some(val))
     }
 
-    /// Case-insensitive request header lookup.
+    /// Extracts all URL-decoded values for a repeated query parameter.
+    pub fn query_all(self, name: String) -> Vec[String] {
+        return self.queries.get_all(name)
+    }
+
+    /// Case-insensitive request header lookup (zero-alloc scan).
     pub fn header(self, name: String) -> Option[String] {
-        return header_value(self.raw_headers, name)
+        return web_header_value_fast(self.raw_headers, name)
+    }
+
+    /// Case-insensitive multi-value request header lookup.
+    pub fn headers(self, name: String) -> Vec[String] {
+        return header_values(self.raw_headers, name)
     }
 
     /// Case-sensitive cookie lookup from `Cookie` request headers.

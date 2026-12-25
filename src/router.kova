@@ -1,5 +1,7 @@
-//! Declarative HTTP Router, nested Route Groups (`.group()`), `:id` / `{id}` / `*wild`
-//! path parameter matching, capturing closure handlers, and automatic `404` / `405` + `Allow`.
+//! Declarative HTTP Router, nested Route Groups (`.group()`), arena-backed
+//! Radix/Trie router with deterministic `static > param > wildcard` precedence,
+//! `:id` / `{id}` / `*wild` path parameter matching, capturing closure handlers,
+//! and automatic `404` / `405` + `Allow`.
 
 package web
 
@@ -9,21 +11,173 @@ import openapi
 import std.sync.{Mutex}
 import std.collections.{Vec}
 import std.http.types.{HttpMethod, HttpRequest}
-import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
+import std.text.{byte_address, byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
 import static_files
 import context
 import middleware
 
 extern "C" fn calloc(count: i64, size: i64) -> i64
 extern "C" fn free(p: i64) -> void
+@no_suspend
+extern "C" fn memcmp(a: i64, b: i64, n: i64) -> i32
+@no_suspend
+extern "C" fn memchr(s: i64, c: i32, n: i64) -> i64
 
 struct RouteEntry {
-    meta_info: RouteMeta = RouteMeta {},
     method: HttpMethod,
     pattern: String,
     handler: Endpoint,
     mw_start: i64,
     mw_len: i64,
+    // Pre-parsed parameter key spans into `pattern` (packed (start << 32) | end).
+    // If > 4 params, param_count = -1 signals pattern-scan fallback in RouteParams.
+    param_count: i64,
+    kp0: i64,
+    kp1: i64,
+    kp2: i64,
+    kp3: i64,
+}
+
+struct StaticEdge {
+    seg: String,
+    first_byte: i64,
+    seg_len: i64,
+    child: i64,
+    next_edge: i64,
+}
+
+struct TrieNode {
+    first_edge: i64,
+    param_child: i64,
+    wild_child: i64,
+    allowed_mask: i64,
+    r_get: i64,
+    r_post: i64,
+    r_put: i64,
+    r_patch: i64,
+    r_delete: i64,
+    r_head: i64,
+    r_options: i64,
+    r_connect: i64,
+    r_trace: i64,
+}
+
+fn trie_node_new() -> TrieNode {
+    return TrieNode {
+        first_edge: -1,
+        param_child: -1,
+        wild_child: -1,
+        allowed_mask: 0,
+        r_get: -1,
+        r_post: -1,
+        r_put: -1,
+        r_patch: -1,
+        r_delete: -1,
+        r_head: -1,
+        r_options: -1,
+        r_connect: -1,
+        r_trace: -1,
+    }
+}
+
+@no_suspend
+fn node_route_for_idx(node: TrieNode, m_idx: i64) -> i64 {
+    if m_idx == 0 { return node.r_get }
+    if m_idx == 1 { return node.r_post }
+    if m_idx == 2 { return node.r_put }
+    if m_idx == 3 { return node.r_patch }
+    if m_idx == 4 { return node.r_delete }
+    if m_idx == 5 { return node.r_head }
+    if m_idx == 6 { return node.r_options }
+    if m_idx == 7 { return node.r_connect }
+    if m_idx == 8 { return node.r_trace }
+    return -1
+}
+
+fn node_set_route_if_absent(mut node: TrieNode, m_idx: i64, route_idx: i64) -> TrieNode {
+    if m_idx == 0 && node.r_get < 0 { node.r_get = route_idx }
+    else if m_idx == 1 && node.r_post < 0 { node.r_post = route_idx }
+    else if m_idx == 2 && node.r_put < 0 { node.r_put = route_idx }
+    else if m_idx == 3 && node.r_patch < 0 { node.r_patch = route_idx }
+    else if m_idx == 4 && node.r_delete < 0 { node.r_delete = route_idx }
+    else if m_idx == 5 && node.r_head < 0 { node.r_head = route_idx }
+    else if m_idx == 6 && node.r_options < 0 { node.r_options = route_idx }
+    else if m_idx == 7 && node.r_connect < 0 { node.r_connect = route_idx }
+    else if m_idx == 8 && node.r_trace < 0 { node.r_trace = route_idx }
+    return node
+}
+
+struct StaticSlot {
+    hash: i64,
+    occupied: bool,
+    path: String,
+    allowed_mask: i64,
+    r_get: i64,
+    r_post: i64,
+    r_put: i64,
+    r_patch: i64,
+    r_delete: i64,
+    r_head: i64,
+    r_options: i64,
+    r_connect: i64,
+    r_trace: i64,
+}
+
+fn static_slot_empty() -> StaticSlot {
+    return StaticSlot {
+        hash: 0,
+        occupied: false,
+        path: "",
+        allowed_mask: 0,
+        r_get: -1, r_post: -1, r_put: -1, r_patch: -1, r_delete: -1,
+        r_head: -1, r_options: -1, r_connect: -1, r_trace: -1,
+    }
+}
+
+@no_suspend
+fn slot_route_for_idx(slot: StaticSlot, m_idx: i64) -> i64 {
+    if m_idx == 0 { return slot.r_get }
+    if m_idx == 1 { return slot.r_post }
+    if m_idx == 2 { return slot.r_put }
+    if m_idx == 3 { return slot.r_patch }
+    if m_idx == 4 { return slot.r_delete }
+    if m_idx == 5 { return slot.r_head }
+    if m_idx == 6 { return slot.r_options }
+    if m_idx == 7 { return slot.r_connect }
+    if m_idx == 8 { return slot.r_trace }
+    return -1
+}
+
+fn slot_set_route_if_absent(mut slot: StaticSlot, m_idx: i64, route_idx: i64) -> StaticSlot {
+    if m_idx == 0 && slot.r_get < 0 { slot.r_get = route_idx }
+    else if m_idx == 1 && slot.r_post < 0 { slot.r_post = route_idx }
+    else if m_idx == 2 && slot.r_put < 0 { slot.r_put = route_idx }
+    else if m_idx == 3 && slot.r_patch < 0 { slot.r_patch = route_idx }
+    else if m_idx == 4 && slot.r_delete < 0 { slot.r_delete = route_idx }
+    else if m_idx == 5 && slot.r_head < 0 { slot.r_head = route_idx }
+    else if m_idx == 6 && slot.r_options < 0 { slot.r_options = route_idx }
+    else if m_idx == 7 && slot.r_connect < 0 { slot.r_connect = route_idx }
+    else if m_idx == 8 && slot.r_trace < 0 { slot.r_trace = route_idx }
+    return slot
+}
+
+@no_suspend
+fn load_u8(base: i64, offset: i64) -> i64 {
+    let p = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](base + offset)) }
+    return builtin.to[i64](unsafe { *p })
+}
+
+@no_suspend
+fn djb2_xor_hash(text: String, size: i64) -> i64 {
+    let base = byte_address(text)
+    let mut h: i64 = 5381
+    let mut i: i64 = 0
+    while i < size {
+        let masked = h & 72057594037927935
+        h = ((masked << 5) + masked) ^ load_u8(base, i)
+        i += 1
+    }
+    return h
 }
 
 struct RouterCore {
@@ -31,26 +185,74 @@ struct RouterCore {
     // generate callback adapters for synchronous handlers in client packages.
     registration: Mutex[bool],
     routes: Vec[RouteEntry],
+    route_metas: Vec[RouteMeta],
+    nodes: Vec[TrieNode],
+    edges: Vec[StaticEdge],
+    static_slots: Vec[StaticSlot],
+    static_count: i64,
+    static_mask: i64,
+    star_node: i64,
     global_mws: Vec[Middleware],
     group_mws: Vec[Middleware],
 }
 
+@no_suspend
 fn router_core_ptr(addr: i64) -> *mut RouterCore {
     return unsafe { ptr.from_addr[*mut RouterCore](builtin.lossy_to[usize](addr)) }
 }
 
-fn method_bit(method: HttpMethod) -> i64 {
+@no_suspend
+fn method_index(method: HttpMethod) -> i64 {
     return match method {
-        HttpMethod.Get => 1,
-        HttpMethod.Post => 2,
-        HttpMethod.Put => 4,
-        HttpMethod.Patch => 8,
-        HttpMethod.Delete => 16,
-        HttpMethod.Head => 32,
-        HttpMethod.Options => 64,
-        HttpMethod.Connect => 128,
-        HttpMethod.Trace => 256,
+        HttpMethod.Get => 0,
+        HttpMethod.Post => 1,
+        HttpMethod.Put => 2,
+        HttpMethod.Patch => 3,
+        HttpMethod.Delete => 4,
+        HttpMethod.Head => 5,
+        HttpMethod.Options => 6,
+        HttpMethod.Connect => 7,
+        HttpMethod.Trace => 8,
     }
+}
+
+@no_suspend
+fn method_index_from_str(m: String) -> i64 {
+    let n = byte_len(m)
+    if n == 3 {
+        let c0 = byte_at(m, 0)
+        if c0 == 71 && byte_at(m, 1) == 69 && byte_at(m, 2) == 84 { return 0 } // GET
+        if c0 == 80 && byte_at(m, 1) == 85 && byte_at(m, 2) == 84 { return 2 } // PUT
+        return -1
+    }
+    if n == 4 {
+        let c0 = byte_at(m, 0)
+        if c0 == 80 && m == "POST" { return 1 }
+        if c0 == 72 && m == "HEAD" { return 5 }
+        return -1
+    }
+    if n == 5 {
+        let c0 = byte_at(m, 0)
+        if c0 == 80 && m == "PATCH" { return 3 }
+        if c0 == 84 && m == "TRACE" { return 8 }
+        return -1
+    }
+    if n == 6 {
+        if m == "DELETE" { return 4 }
+        return -1
+    }
+    if n == 7 {
+        let c0 = byte_at(m, 0)
+        if c0 == 79 && m == "OPTIONS" { return 6 }
+        if c0 == 67 && m == "CONNECT" { return 7 }
+        return -1
+    }
+    return -1
+}
+
+@no_suspend
+fn method_bit(method: HttpMethod) -> i64 {
+    return 1 << method_index(method)
 }
 
 fn format_allow_header(mask: i64) -> String {
@@ -97,87 +299,128 @@ fn join_route_path(prefix: String, sub: String) -> String {
     return clean_prefix + clean_sub
 }
 
-fn segment_end(text: String, start: i64, size: i64) -> i64 {
-    return find_byte_offset(text, "/", start) ?? size
+@no_suspend
+fn segment_end_ptr(base: i64, start: i64, size: i64) -> i64 {
+    if start >= size { return size }
+    let found = unsafe { memchr(base + start, 47, size - start) }
+    if found == 0 { return size }
+    return found - base
 }
 
+@no_suspend
+fn segment_end(text: String, start: i64, size: i64) -> i64 {
+    return segment_end_ptr(byte_address(text), start, size)
+}
+
+@no_suspend
 fn range_eq(left: String, l_start: i64, l_end: i64, right: String, r_start: i64, r_end: i64) -> bool {
     let n = l_end - l_start
     if n != r_end - r_start { return false }
-    let mut i = 0
-    while i < n {
-        if byte_at(left, l_start + i) != byte_at(right, r_start + i) {
-            return false
-        }
-        i += 1
-    }
-    return true
+    if n == 0 { return true }
+    return unsafe { memcmp(byte_address(left) + l_start, byte_address(right) + r_start, n) == 0 }
 }
 
-/// Scores `path` against `pattern` without allocating, returning `-1` on mismatch:
-/// - Literal segments (score +3)
-/// - Colon parameters `:id` (score +1)
-/// - Brace parameters `{id}` (score +1)
-/// - Catch-all wildcards `*rest` at the final segment (score +0)
-fn match_route_score(pattern: String, path: String) -> i64 {
-    if pattern == "*" {
-        return if path == "*" { 0 } else { -1 }
+@no_suspend
+fn has_nul_byte(text: String, size: i64) -> bool {
+    if size <= 0 { return false }
+    return unsafe { memchr(byte_address(text), 0, size) != 0 }
+}
+
+@no_suspend
+fn is_dotdot_ptr(base: i64, start: i64, end: i64) -> bool {
+    return (end - start) == 2 && load_u8(base, start) == 46 && load_u8(base, start + 1) == 46
+}
+
+struct CaptureBuf {
+    count: i64,
+    v0: i64,
+    v1: i64,
+    v2: i64,
+    v3: i64,
+    allowed_mask: i64,
+}
+
+@no_suspend
+fn capture_push(buf: *mut CaptureBuf, span: i64) -> void {
+    unsafe {
+        let idx = (*buf).count
+        if idx == 0 { (*buf).v0 = span }
+        else if idx == 1 { (*buf).v1 = span }
+        else if idx == 2 { (*buf).v2 = span }
+        else if idx == 3 { (*buf).v3 = span }
+        (*buf).count = idx + 1
     }
-    if !starts_with(pattern, "/") || !starts_with(path, "/") {
+}
+
+@no_suspend
+fn trie_match_rec(nodes: []TrieNode, edges: []StaticEdge, node_idx: i64, m_idx: i64, path_base: i64,
+    pos: i64, path_len: i64, at_end: bool, cap: *mut CaptureBuf) -> i64 {
+    let node = nodes[node_idx]
+    if at_end {
+        unsafe { (*cap).allowed_mask = (*cap).allowed_mask | node.allowed_mask }
+        if m_idx >= 0 {
+            let r = node_route_for_idx(node, m_idx)
+            if r >= 0 { return r }
+        }
         return -1
     }
-    let pat_len = byte_len(pattern)
-    let path_len = byte_len(path)
-    if pat_len == 1 && path_len == 1 {
-        return 3
+
+    let a_end = segment_end_ptr(path_base, pos, path_len)
+    let seg_len = a_end - pos
+    // Reject path traversal `..` segments across all routes.
+    if is_dotdot_ptr(path_base, pos, a_end) {
+        return -1
     }
-    let mut p = 1
-    let mut a = 1
-    let mut score: i64 = 1
+    let next_at_end = a_end == path_len
+    let next_pos = if next_at_end { path_len } else { a_end + 1 }
 
-    while true {
-        let p_end = segment_end(pattern, p, pat_len)
-        let a_end = segment_end(path, a, path_len)
-        let seg_len = p_end - p
-        let first = if seg_len > 0 { byte_at(pattern, p) } else { 0 }
-
-        // Wildcard `*name` must be the final segment.
-        if first == 42 {
-            return if p_end == pat_len && seg_len > 1 { score } else { -1 }
-        }
-
-        // Colon parameter `:name`
-        if first == 58 {
-            if seg_len <= 1 || a == a_end {
-                return -1
+    // 1. Static edges (highest priority)
+    let mut ei = node.first_edge
+    if ei >= 0 {
+        let first_b = if seg_len > 0 { load_u8(path_base, pos) } else { 0 }
+        while ei >= 0 {
+            let edge = edges[ei]
+            if edge.seg_len == seg_len && edge.first_byte == first_b &&
+                (seg_len <= 1 || unsafe { memcmp(byte_address(edge.seg), path_base + pos, seg_len) == 0 }) {
+                let found = trie_match_rec(nodes, edges, edge.child, m_idx, path_base, next_pos, path_len, next_at_end, cap)
+                if found >= 0 { return found }
+                break
             }
-            score += 1
-        } else if first == 123 && seg_len >= 3 && byte_at(pattern, p_end - 1) == 125 {
-            // Brace parameter `{name}`
-            if a == a_end {
-                return -1
-            }
-            score += 1
-        } else {
-            // Literal segment
-            if !range_eq(pattern, p, p_end, path, a, a_end) {
-                return -1
-            }
-            score += 3
+            ei = edge.next_edge
         }
-
-        if p_end == pat_len || a_end == path_len {
-            return if p_end == pat_len && a_end == path_len { score } else { -1 }
-        }
-        p = p_end + 1
-        a = a_end + 1
     }
-}
 
-struct RouteLookup {
-    matched_index: i64,
-    pattern: String,
-    allowed_mask: i64,
+    // 2. Single-segment parameter child (`:name` / `{name}`), requires non-empty segment
+    if node.param_child >= 0 && seg_len > 0 {
+        let saved = unsafe { (*cap).count }
+        capture_push(cap, pack_span(pos, a_end))
+        let found = trie_match_rec(nodes, edges, node.param_child, m_idx, path_base, next_pos, path_len, next_at_end, cap)
+        if found >= 0 { return found }
+        unsafe { (*cap).count = saved }
+    }
+
+    // 3. Catch-all wildcard child (`*rest`), lowest priority, consumes remainder of path
+    if node.wild_child >= 0 {
+        // Also ensure no `..` segment exists anywhere in the wildcard tail.
+        let mut scan = pos
+        while scan < path_len {
+            let s_end = segment_end_ptr(path_base, scan, path_len)
+            if is_dotdot_ptr(path_base, scan, s_end) { return -1 }
+            if s_end == path_len { break }
+            scan = s_end + 1
+        }
+        let wnode = nodes[node.wild_child]
+        unsafe { (*cap).allowed_mask = (*cap).allowed_mask | wnode.allowed_mask }
+        if m_idx >= 0 {
+            let r = node_route_for_idx(wnode, m_idx)
+            if r >= 0 {
+                capture_push(cap, pack_span(pos, path_len))
+                return r
+            }
+        }
+    }
+
+    return -1
 }
 
 /// Declarative HTTP router with global middleware, nested route groups, and capturing closures.
@@ -198,12 +441,19 @@ impl Router {
         assert_msg(base != 0, "web.Router: out of memory")
         let addr = (base + align - 1) & -align
         let p = router_core_ptr(addr)
+        let mut nodes = Vec[TrieNode].new()
+        nodes.push(trie_node_new())
         unsafe {
             *p = RouterCore {
-    // Serialize builder mutations. The suspending lock also makes Kova 0.5
-    // generate callback adapters for synchronous handlers in client packages.
                 registration: Mutex[bool].new(false),
                 routes: Vec[RouteEntry].new(),
+                route_metas: Vec[RouteMeta].new(),
+                nodes: move nodes,
+                edges: Vec[StaticEdge].new(),
+                static_slots: Vec[StaticSlot].new(),
+                static_count: 0,
+                static_mask: 0,
+                star_node: -1,
                 global_mws: Vec[Middleware].new(),
                 group_mws: Vec[Middleware].new(),
             }
@@ -318,9 +568,7 @@ impl Router {
         defer guard.drop()
         let index = self.route_count() - 1
         assert_msg(index >= 0, "describe requires a registered route")
-        let mut entry = self.route_at(index)
-        entry.meta_info = info
-        unsafe { let _ = (*p).routes.set(index, entry) }
+        unsafe { let _ = (*p).route_metas.set(index, info) }
         return self
     }
 
@@ -338,52 +586,33 @@ impl Router {
         return unsafe { (*p).routes.len() }
     }
 
-    fn global_mw_len(self) -> i64 {
-        let p = router_core_ptr(self.addr)
-        return unsafe { (*p).global_mws.len() }
-    }
-
+    @no_suspend
     fn global_mw_at(self, index: i64) -> Middleware {
         let p = router_core_ptr(self.addr)
         return unsafe { (*p).global_mws[index] }
     }
 
+    @no_suspend
     fn group_mw_at(self, index: i64) -> Middleware {
         let p = router_core_ptr(self.addr)
         return unsafe { (*p).group_mws[index] }
     }
 
+    @no_suspend
+    fn global_mw_len(self) -> i64 {
+        let p = router_core_ptr(self.addr)
+        return unsafe { (*p).global_mws.len() }
+    }
+
+    @no_suspend
     fn route_at(self, index: i64) -> RouteEntry {
         let p = router_core_ptr(self.addr)
         return unsafe { (*p).routes[index] }
     }
 
-    fn lookup(self, method: Option[HttpMethod], path: String) -> RouteLookup {
-        let count = self.route_count()
-        let mut best_index: i64 = -1
-        let mut best_score: i64 = -1
-        let mut best_pattern = ""
-        let mut allowed_mask: i64 = 0
-
-        let mut i = 0
-        while i < count {
-            let entry = self.route_at(i)
-            let score = match_route_score(entry.pattern, path)
-            if score >= 0 {
-                allowed_mask = allowed_mask | method_bit(entry.method)
-                if Some(entry.method) == method && score > best_score {
-                    best_score = score
-                    best_index = i
-                    best_pattern = entry.pattern
-                }
-            }
-            i += 1
-        }
-        return RouteLookup {
-            matched_index: best_index,
-            pattern: best_pattern,
-            allowed_mask: allowed_mask,
-        }
+    fn route_meta_at(self, index: i64) -> RouteMeta {
+        let p = router_core_ptr(self.addr)
+        return unsafe { (*p).route_metas[index] }
     }
 
     /// Dispatches an owned `HttpRequest` through global middlewares, route matching,
@@ -395,68 +624,191 @@ impl Router {
     }
 
     /// Dispatches a pre-built `Ctx` (useful for in-process unit testing).
+    /// Flattened to avoid redundant stackless coroutine wrapper frames on the hot path.
     @io
     pub fn handle_ctx(self, ctx: Ctx) -> Response {
-        return self.dispatch(ctx, None)
+        let global_len = self.global_mw_len()
+        if global_len == 0 {
+            return self.dispatch_matched(ctx, None, None)
+        }
+        let entry = Next {
+            leases: None,
+            router: self,
+            is_group: false,
+            fetch: noop_mw_fetch,
+            count: global_len,
+            index: 0,
+            terminal: Endpoint.Dispatch(self),
+        }
+        return entry.run(ctx)
     }
 
     fn dispatch(self, ctx: Ctx, leases: StreamLeases) -> Response {
-        return self.dispatch_with_terminal(ctx, leases, None)
+        let global_len = self.global_mw_len()
+        if global_len == 0 {
+            return self.dispatch_matched(ctx, leases, None)
+        }
+        let entry = Next {
+            leases: leases,
+            router: self,
+            is_group: false,
+            fetch: noop_mw_fetch,
+            count: global_len,
+            index: 0,
+            terminal: Endpoint.Dispatch(self),
+        }
+        return entry.run(ctx)
     }
 
     fn reject_oversized(self, ctx: Ctx, leases: StreamLeases) -> Response {
         let reject: Handler = |_ctx: Ctx| -> Response {
             return Response.error(WebError.PayloadTooLarge("request body exceeds server limit"))
         }
-        return self.dispatch_with_terminal(ctx, leases, Some(Endpoint.Plain(reject)))
-    }
-
-    fn dispatch_with_terminal(self, ctx: Ctx, leases: StreamLeases, rejection: Option[Endpoint]) -> Response {
+        let rejection = Some(Endpoint.Plain(reject))
         let global_len = self.global_mw_len()
+        if global_len == 0 {
+            return self.dispatch_matched(ctx, leases, rejection)
+        }
         let router_copy = self
         let terminal: Handler = |req_ctx: Ctx| -> Response {
             return router_copy.dispatch_matched(req_ctx, leases, rejection)
         }
-        if global_len == 0 {
-            return self.dispatch_matched(ctx, leases, rejection)
+        let entry = Next {
+            leases: leases,
+            router: self,
+            is_group: false,
+            fetch: noop_mw_fetch,
+            count: global_len,
+            index: 0,
+            terminal: Endpoint.Plain(terminal),
         }
-        let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
-            return router_copy.global_mw_at(idx)
-        }
-        return run_pipeline(global_len, fetch, Endpoint.Plain(terminal), ctx, leases)
+        return entry.run(ctx)
     }
 
     fn dispatch_matched(self, ctx: Ctx, leases: StreamLeases, rejection: Option[Endpoint]) -> Response {
-        let lookup = self.lookup(ctx.method_kind(), ctx.path())
+        let p = router_core_ptr(self.addr)
+        let path = ctx.path()
+        let path_len = byte_len(path)
+        let m_idx = method_index_from_str(ctx.method())
 
-        if lookup.matched_index < 0 {
+        let mut cap = CaptureBuf {
+            count: 0,
+            v0: 0, v1: 0, v2: 0, v3: 0,
+            allowed_mask: 0,
+        }
+        let cap_ptr = unsafe { builtin.ptr_cast[*mut CaptureBuf](&cap) }
+
+        let mut matched_index: i64 = -1
+        // O(1) fast path for exact static routes (zero trie traversal, zero CaptureBuf)
+        let smask = unsafe { (*p).static_mask }
+        if smask > 0 && m_idx >= 0 && path_len > 0 && byte_at(path, 0) == 47 {
+            let h = djb2_xor_hash(path, path_len)
+            let slots = unsafe { (*p).static_slots.as_slice() }
+            let mut idx = h & smask
+            while true {
+                let slot = slots[idx]
+                if !slot.occupied { break }
+                if slot.hash == h && slot.path == path {
+                    let s_route = slot_route_for_idx(slot, m_idx)
+                    if s_route >= 0 {
+                        matched_index = s_route
+                    }
+                    break
+                }
+                idx = (idx + 1) & smask
+            }
+        }
+
+        if matched_index < 0 && path_len > 0 && !has_nul_byte(path, path_len) {
+            let nodes = unsafe { (*p).nodes.as_slice() }
+            let edges = unsafe { (*p).edges.as_slice() }
+            if path == "*" {
+                let s_idx = unsafe { (*p).star_node }
+                if s_idx >= 0 {
+                    let snode = nodes[s_idx]
+                    cap.allowed_mask = snode.allowed_mask
+                    if m_idx >= 0 {
+                        matched_index = node_route_for_idx(snode, m_idx)
+                    }
+                }
+            } else if byte_at(path, 0) == 47 {
+                if path_len == 1 {
+                    let root = nodes[0]
+                    cap.allowed_mask = root.allowed_mask
+                    if m_idx >= 0 {
+                        matched_index = node_route_for_idx(root, m_idx)
+                    }
+                    // Also allow root catch-all `/*rest` if no exact `/` match
+                    if matched_index < 0 && root.wild_child >= 0 {
+                        let wnode = nodes[root.wild_child]
+                        cap.allowed_mask = cap.allowed_mask | wnode.allowed_mask
+                        if m_idx >= 0 {
+                            let wr = node_route_for_idx(wnode, m_idx)
+                            if wr >= 0 {
+                                matched_index = wr
+                                capture_push(cap_ptr, pack_span(1, 1))
+                            }
+                        }
+                    }
+                } else {
+                    matched_index = trie_match_rec(nodes, edges, 0, m_idx, byte_address(path), 1, path_len, false, cap_ptr)
+                }
+            }
+        }
+
+        if matched_index < 0 {
             if let Some(reject) = rejection { return reject.run(ctx) }
-            if lookup.allowed_mask != 0 {
-                let allow = format_allow_header(lookup.allowed_mask)
+            if cap.allowed_mask != 0 {
+                let allow = format_allow_header(cap.allowed_mask)
                 return Response.error(WebError.MethodNotAllowed(
-                    "HTTP method " + ctx.method() + " not allowed for " + ctx.path()
+                    "HTTP method " + ctx.method() + " not allowed for " + path
                 )).with_header("Allow", allow)
             }
             return Response.error(WebError.NotFound(
-                "route not found: " + ctx.path()
+                "route not found: " + path
             ))
         }
 
-        let entry = self.route_at(lookup.matched_index)
-        let routed_ctx = ctx.with_params(RouteParams.from_match(lookup.pattern, ctx.path()))
+        let entry = self.route_at(matched_index)
+        let params = if entry.param_count == 0 {
+            RouteParams.empty()
+        } else if entry.param_count > 0 && entry.param_count <= 4 && cap.count == entry.param_count {
+            RouteParams.from_captured(
+                entry.pattern, path, entry.param_count,
+                entry.kp0, cap.v0,
+                entry.kp1, cap.v1,
+                entry.kp2, cap.v2,
+                entry.kp3, cap.v3
+            )
+        } else {
+            RouteParams.from_match(entry.pattern, path)
+        }
+        let routed_ctx = ctx.with_params(params)
         let terminal = rejection ?? entry.handler
         if entry.mw_len == 0 {
-            return terminal.run(routed_ctx)
+            return match terminal {
+                Endpoint.Plain(handler) => handler(routed_ctx),
+                Endpoint.Fallible(handler) => handler(routed_ctx) catch err { Response.error(err) },
+                Endpoint.Document(body) => Response.ok_json(body),
+                Endpoint.WebSocket(handler) => upgrade(routed_ctx, handler),
+                Endpoint.Events(handler) => events(routed_ctx, handler),
+                Endpoint.Files(files) => files.serve(routed_ctx, routed_ctx.param("asset") ?? ""),
+                Endpoint.Dispatch(r) => r.dispatch_matched(routed_ctx, leases, None),
+            }
         }
-        let router_copy = self
-        let start = entry.mw_start
-        let fetch: fn(i64) -> Middleware = |idx: i64| -> Middleware {
-            return router_copy.group_mw_at(start + idx)
+        let group_next = Next {
+            leases: leases,
+            router: self,
+            is_group: true,
+            fetch: noop_mw_fetch,
+            count: entry.mw_start + entry.mw_len,
+            index: entry.mw_start,
+            terminal: terminal,
         }
-        return run_pipeline(entry.mw_len, fetch, terminal, routed_ctx, leases)
+        return group_next.run(routed_ctx)
     }
 
-    fn append_group_middleware(self, prev_start: i64, prev_len: i64, mw: Middleware) -> (i64, i64) {
+    fn append_group_middleware(self, prev_start: i64, prev_len: i64, mw: Middleware) -> i64 {
         let p = router_core_ptr(self.addr)
         let lock = unsafe { (*p).registration }
         let guard = lock.lock()
@@ -469,7 +821,230 @@ impl Router {
             i += 1
         }
         unsafe { (*p).group_mws.push(mw) }
-        return (new_start, prev_len + 1)
+        return new_start
+    }
+
+    fn insert_into_trie_locked(self, p: *mut RouterCore, m_idx: i64, mask: i64, pattern: String, route_idx: i64) -> (i64, i64, i64, i64, i64) {
+        let mut pcount: i64 = 0
+        let mut kp0: i64 = 0
+        let mut kp1: i64 = 0
+        let mut kp2: i64 = 0
+        let mut kp3: i64 = 0
+
+        if pattern == "*" {
+            let mut s_idx = unsafe { (*p).star_node }
+            if s_idx < 0 {
+                s_idx = unsafe { (*p).nodes.len() }
+                unsafe {
+                    (*p).nodes.push(trie_node_new())
+                    (*p).star_node = s_idx
+                }
+            }
+            let mut node = unsafe { (*p).nodes[s_idx] }
+            node.allowed_mask = node.allowed_mask | mask
+            node = node_set_route_if_absent(node, m_idx, route_idx)
+            unsafe { let _ = (*p).nodes.set(s_idx, node) }
+            return (0, 0, 0, 0, 0)
+        }
+
+        if !starts_with(pattern, "/") {
+            return (-2, 0, 0, 0, 0)
+        }
+        let pat_len = byte_len(pattern)
+        if has_nul_byte(pattern, pat_len) {
+            return (-2, 0, 0, 0, 0)
+        }
+        if pat_len > 1 {
+            let pat_base = byte_address(pattern)
+            let mut vpos: i64 = 1
+            while true {
+                let vend = segment_end_ptr(pat_base, vpos, pat_len)
+                let vlen = vend - vpos
+                if is_dotdot_ptr(pat_base, vpos, vend) {
+                    return (-2, 0, 0, 0, 0)
+                }
+                let vf = if vlen > 0 { load_u8(pat_base, vpos) } else { 0 }
+                if vf == 42 && (vend != pat_len || vlen <= 1) {
+                    return (-2, 0, 0, 0, 0)
+                }
+                if vf == 58 && vlen <= 1 {
+                    return (-2, 0, 0, 0, 0)
+                }
+                if vend == pat_len { break }
+                vpos = vend + 1
+            }
+        }
+        let mut cur: i64 = 0
+
+        if pat_len > 1 {
+            let mut pos: i64 = 1
+            while true {
+                let p_end = segment_end(pattern, pos, pat_len)
+                let seg_len = p_end - pos
+                let first = if seg_len > 0 { byte_at(pattern, pos) } else { 0 }
+
+                if first == 42 {
+                    // Wildcard `*name` must be final segment with non-empty name
+                    if p_end != pat_len || seg_len <= 1 {
+                        return (-2, 0, 0, 0, 0)
+                    }
+                    let span = pack_span(pos + 1, p_end)
+                    if pcount == 0 { kp0 = span }
+                    else if pcount == 1 { kp1 = span }
+                    else if pcount == 2 { kp2 = span }
+                    else if pcount == 3 { kp3 = span }
+                    pcount += 1
+
+                    let mut node = unsafe { (*p).nodes[cur] }
+                    let mut child = node.wild_child
+                    if child < 0 {
+                        child = unsafe { (*p).nodes.len() }
+                        unsafe { (*p).nodes.push(trie_node_new()) }
+                        node.wild_child = child
+                        unsafe { let _ = (*p).nodes.set(cur, node) }
+                    }
+                    cur = child
+                    break
+                } else if first == 58 {
+                    // Colon parameter `:name`
+                    if seg_len <= 1 { return (-2, 0, 0, 0, 0) }
+                    let span = pack_span(pos + 1, p_end)
+                    if pcount == 0 { kp0 = span }
+                    else if pcount == 1 { kp1 = span }
+                    else if pcount == 2 { kp2 = span }
+                    else if pcount == 3 { kp3 = span }
+                    pcount += 1
+
+                    let mut node = unsafe { (*p).nodes[cur] }
+                    let mut child = node.param_child
+                    if child < 0 {
+                        child = unsafe { (*p).nodes.len() }
+                        unsafe { (*p).nodes.push(trie_node_new()) }
+                        node.param_child = child
+                        unsafe { let _ = (*p).nodes.set(cur, node) }
+                    }
+                    cur = child
+                } else if first == 123 && seg_len >= 3 && byte_at(pattern, p_end - 1) == 125 {
+                    // Brace parameter `{name}`
+                    let span = pack_span(pos + 1, p_end - 1)
+                    if pcount == 0 { kp0 = span }
+                    else if pcount == 1 { kp1 = span }
+                    else if pcount == 2 { kp2 = span }
+                    else if pcount == 3 { kp3 = span }
+                    pcount += 1
+
+                    let mut node = unsafe { (*p).nodes[cur] }
+                    let mut child = node.param_child
+                    if child < 0 {
+                        child = unsafe { (*p).nodes.len() }
+                        unsafe { (*p).nodes.push(trie_node_new()) }
+                        node.param_child = child
+                        unsafe { let _ = (*p).nodes.set(cur, node) }
+                    }
+                    cur = child
+                } else {
+                    // Static literal segment
+                    let mut node = unsafe { (*p).nodes[cur] }
+                    let mut found_child: i64 = -1
+                    let mut ei = node.first_edge
+                    while ei >= 0 {
+                        let edge = unsafe { (*p).edges[ei] }
+                        if edge.seg_len == seg_len && edge.first_byte == first &&
+                            range_eq(edge.seg, 0, seg_len, pattern, pos, p_end) {
+                            found_child = edge.child
+                            break
+                        }
+                        ei = edge.next_edge
+                    }
+                    if found_child < 0 {
+                        found_child = unsafe { (*p).nodes.len() }
+                        let new_edge_idx = unsafe { (*p).edges.len() }
+                        unsafe {
+                            (*p).nodes.push(trie_node_new())
+                            (*p).edges.push(StaticEdge {
+                                seg: byte_slice(pattern, pos, p_end),
+                                first_byte: first,
+                                seg_len: seg_len,
+                                child: found_child,
+                                next_edge: node.first_edge,
+                            })
+                        }
+                        node.first_edge = new_edge_idx
+                        unsafe { let _ = (*p).nodes.set(cur, node) }
+                    }
+                    cur = found_child
+                }
+
+                if p_end == pat_len { break }
+                pos = p_end + 1
+            }
+        }
+
+        let mut term = unsafe { (*p).nodes[cur] }
+        term.allowed_mask = term.allowed_mask | mask
+        term = node_set_route_if_absent(term, m_idx, route_idx)
+        unsafe { let _ = (*p).nodes.set(cur, term) }
+
+        let final_count = if pcount > 4 { -1 } else { pcount }
+        return (final_count, kp0, kp1, kp2, kp3)
+    }
+
+    fn insert_static_slot_locked(self, p: *mut RouterCore, m_idx: i64, mask: i64, path: String, route_idx: i64) -> void {
+        let mut cap = unsafe { (*p).static_slots.len() }
+        let count = unsafe { (*p).static_count }
+        if cap == 0 || (count + 1) * 10 >= cap * 6 {
+            let new_cap = if cap == 0 { 64 } else { cap * 2 }
+            let new_mask = new_cap - 1
+            let mut fresh = Vec[StaticSlot].with_capacity(new_cap)
+            let mut i = 0
+            while i < new_cap {
+                fresh.push(static_slot_empty())
+                i += 1
+            }
+            let mut oi = 0
+            while oi < cap {
+                let old_s = unsafe { (*p).static_slots[oi] }
+                if old_s.occupied {
+                    let mut idx = old_s.hash & new_mask
+                    while fresh[idx].occupied {
+                        idx = (idx + 1) & new_mask
+                    }
+                    let _ = fresh.set(idx, old_s)
+                }
+                oi += 1
+            }
+            unsafe {
+                (*p).static_slots.drop()
+                (*p).static_slots = move fresh
+                (*p).static_mask = new_mask
+            }
+            cap = new_cap
+        }
+        let h = djb2_xor_hash(path, byte_len(path))
+        let smask = unsafe { (*p).static_mask }
+        let mut idx = h & smask
+        while true {
+            let mut slot = unsafe { (*p).static_slots[idx] }
+            if !slot.occupied {
+                slot.occupied = true
+                slot.hash = h
+                slot.path = path
+                slot.allowed_mask = mask
+                slot = slot_set_route_if_absent(slot, m_idx, route_idx)
+                unsafe {
+                    let _ = (*p).static_slots.set(idx, slot)
+                    (*p).static_count = (*p).static_count + 1
+                }
+                return
+            }
+            if slot.hash == h && slot.path == path {
+                slot.allowed_mask = slot.allowed_mask | mask
+                slot = slot_set_route_if_absent(slot, m_idx, route_idx)
+                unsafe { let _ = (*p).static_slots.set(idx, slot) }
+                return
+            }
+            idx = (idx + 1) & smask
+        }
     }
 
     fn add_grouped_route(self, method: HttpMethod, full_pattern: String, handler: Endpoint,
@@ -478,6 +1053,13 @@ impl Router {
         let lock = unsafe { (*p).registration }
         let guard = lock.lock()
         defer guard.drop()
+        let route_idx = unsafe { (*p).routes.len() }
+        let m_idx = method_index(method)
+        let mask = 1 << m_idx
+        let (pcount, kp0, kp1, kp2, kp3) = self.insert_into_trie_locked(p, m_idx, mask, full_pattern, route_idx)
+        if pcount == 0 && full_pattern != "*" && starts_with(full_pattern, "/") {
+            self.insert_static_slot_locked(p, m_idx, mask, full_pattern, route_idx)
+        }
         unsafe {
             (*p).routes.push(RouteEntry {
                 method: method,
@@ -485,18 +1067,28 @@ impl Router {
                 handler: handler,
                 mw_start: mw_start,
                 mw_len: mw_len,
+                param_count: pcount,
+                kp0: kp0,
+                kp1: kp1,
+                kp2: kp2,
+                kp3: kp3,
             })
+            (*p).route_metas.push(RouteMeta {})
         }
     }
 
-    /// Releases route table and middleware storage. Call once after serving completes.
+    /// Releases route table, trie arena, and middleware storage. Call once after serving completes.
     @io
     pub fn destroy(self) -> void {
         if self.base == 0 { return }
         let p = router_core_ptr(self.addr)
         unsafe {
+            (*p).nodes.drop()
+            (*p).edges.drop()
+            (*p).static_slots.drop()
             (*p).registration.destroy()
             (*p).routes.drop()
+            (*p).route_metas.drop()
             (*p).global_mws.drop()
             (*p).group_mws.drop()
             free(self.base)
@@ -519,9 +1111,9 @@ impl RouteGroup {
     }
 
     pub fn layer(mut self, mw: Middleware) -> RouteGroup {
-        let (next_start, next_len) = self.router.append_group_middleware(self.mw_start, self.mw_len, mw)
+        let next_start = self.router.append_group_middleware(self.mw_start, self.mw_len, mw)
         self.mw_start = next_start
-        self.mw_len = next_len
+        self.mw_len = self.mw_len + 1
         return self
     }
 

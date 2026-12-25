@@ -1,0 +1,241 @@
+//! Regression & security audit tests for `kova-pl/web`:
+//! - Radix/Trie deterministic precedence (`static > param > wildcard`, no score collisions)
+//! - Path traversal (`..`) & NUL-byte rejection at router and `decode_component` layers
+//! - Header case-insensitivity, multi-value `Ctx.headers` / `Response.headers_all`, and
+//!   `BodyLimit` duplicate/conflicting/negative `Content-Length` smuggling defense
+//! - `Cors` `Vary: Origin` cache-poisoning fix under `allow_credentials: true`
+//! - `QueryMap.get_all` / `Ctx.query_all` & leading-`?` handling
+//! - `StreamAction` compactness & leak-free discarded stream dispatch
+//! - `405 Allow` accuracy across static/param/wildcard and invalid route pattern rejection
+
+package web_audit_test
+
+import std.http.sse.{SseStream}
+import std.text.{contains}
+import web.{
+    BodyLimit, Cors, CorsConfig, Ctx, Next, QueryMap, Recovery, RequestId,
+    Response, RouteParams, Router, TestApp, WebError, WsConn, middleware_fn,
+}
+
+@test("Radix/Trie enforces deterministic left-to-right static > param > wildcard precedence")
+fn test_radix_precedence_no_score_collision() {
+    let app = Router.new()
+    defer app.destroy()
+
+    // Previously both `/a/:b/c` and `/a/x/:y` received additive score 8 (registration-order bug!)
+    let _ = app.get("/a/:b/c", |ctx: Ctx| -> Response {
+        return Response.ok_text("param-first:" + (ctx.param("b") ?? ""))
+    })
+    let _ = app.get("/a/x/:y", |ctx: Ctx| -> Response {
+        return Response.ok_text("static-first:" + (ctx.param("y") ?? ""))
+    })
+
+    // Previously `/a/:b/:c/:d/:e` (score 8) beat `/a/static/*rest` (score 7)!
+    let _ = app.get("/a/:b/:c/:d/:e", |_ctx: Ctx| -> Response {
+        return Response.ok_text("four-params")
+    })
+    let _ = app.get("/a/static/*rest", |ctx: Ctx| -> Response {
+        return Response.ok_text("static-wild:" + (ctx.param("rest") ?? ""))
+    })
+
+    let r1 = app.handle_ctx(Ctx.test_request("GET", "/a/x/c", "", "", ""))
+    assert_eq(builtin.to[i64](r1.status), 200)
+    assert_msg(r1.body == "static-first:c", "static segment x beats param :b at segment 2")
+
+    let r2 = app.handle_ctx(Ctx.test_request("GET", "/a/other/c", "", "", ""))
+    assert_eq(builtin.to[i64](r2.status), 200)
+    assert_msg(r2.body == "param-first:other", "backtracks to param route when static fails")
+
+    let r3 = app.handle_ctx(Ctx.test_request("GET", "/a/static/p1/p2/p3", "", "", ""))
+    assert_eq(builtin.to[i64](r3.status), 200)
+    assert_msg(r3.body == "static-wild:p1/p2/p3", "static prefix + wildcard beats param at segment 2")
+}
+
+@test("Router rejects path traversal '..' segments and NUL bytes across all routes")
+fn test_router_path_traversal_and_nul_guard() {
+    let app = Router.new()
+    defer app.destroy()
+
+    let _ = app.get("/files/*rest", |ctx: Ctx| -> Response {
+        return Response.ok_text(ctx.param("rest") ?? "")
+    })
+    let _ = app.get("/users/:id/profile", |ctx: Ctx| -> Response {
+        return Response.ok_text(ctx.param("id") ?? "")
+    })
+
+    let r_dotdot_wild = app.handle_ctx(Ctx.test_request("GET", "/files/a/../secret", "", "", ""))
+    assert_eq(builtin.to[i64](r_dotdot_wild.status), 404)
+
+    let r_dotdot_param = app.handle_ctx(Ctx.test_request("GET", "/users/../profile", "", "", ""))
+    assert_eq(builtin.to[i64](r_dotdot_param.status), 404)
+
+    let r_nul = app.handle_ctx(Ctx.test_request("GET", "/files/index.html\x00.png", "", "", ""))
+    assert_eq(builtin.to[i64](r_nul.status), 404)
+
+    // Valid paths with dots inside filenames still match cleanly
+    let r_ok = app.handle_ctx(Ctx.test_request("GET", "/files/v1.2/app..min.js", "", "", ""))
+    assert_eq(builtin.to[i64](r_ok.status), 200)
+    assert_msg(r_ok.body == "v1.2/app..min.js", "non-traversal dots allowed")
+}
+
+@test("BodyLimit defends against duplicate, conflicting, and negative Content-Length smuggling")
+fn test_body_limit_content_length_smuggling() {
+    let app = Router.new()
+    defer app.destroy()
+    let _ = app.use_middleware(BodyLimit.new(64))
+    let _ = app.post("/upload", |_ctx: Ctx| -> Response { return Response.ok_text("ok") })
+
+    // Duplicate conflicting Content-Length (first small, second huge) -> 400 Bad Request
+    let r_conflict = app.handle_ctx(Ctx.test_request(
+        "POST", "/upload", "", "Content-Length: 4\r\nContent-Length: 99999", "abcd"
+    ))
+    assert_eq(builtin.to[i64](r_conflict.status), 400)
+
+    // Reverse order (first huge, second small) must ALSO return 400 Bad Request, not 413
+    let r_conflict_rev = app.handle_ctx(Ctx.test_request(
+        "POST", "/upload", "", "Content-Length: 99999\r\nContent-Length: 4", "abcd"
+    ))
+    assert_eq(builtin.to[i64](r_conflict_rev.status), 400)
+
+    // Negative Content-Length -> 400 Bad Request
+    let r_neg = app.handle_ctx(Ctx.test_request(
+        "POST", "/upload", "", "Content-Length: -10", ""
+    ))
+    assert_eq(builtin.to[i64](r_neg.status), 400)
+
+    // Non-numeric Content-Length -> 400 Bad Request
+    let r_bad = app.handle_ctx(Ctx.test_request(
+        "POST", "/upload", "", "Content-Length: abc", ""
+    ))
+    assert_eq(builtin.to[i64](r_bad.status), 400)
+
+    // Identical duplicate Content-Length exceeding limit -> 413 Payload Too Large
+    let r_big = app.handle_ctx(Ctx.test_request(
+        "POST", "/upload", "", "Content-Length: 100\r\nContent-Length: 100", ""
+    ))
+    assert_eq(builtin.to[i64](r_big.status), 413)
+
+    // Valid Content-Length within limit -> 200 OK
+    let r_ok = app.handle_ctx(Ctx.test_request(
+        "POST", "/upload", "", "Content-Length: 4", "abcd"
+    ))
+    assert_eq(builtin.to[i64](r_ok.status), 200)
+}
+
+@test("CORS emits Vary: Origin when reflecting origin with allow_credentials=true")
+fn test_cors_vary_origin_credentials() {
+    let app = Router.new()
+    defer app.destroy()
+    let cfg = CorsConfig.permissive().with_credentials(true)
+    let _ = app.use_middleware(Cors.new(cfg))
+    let _ = app.get("/data", |_ctx: Ctx| -> Response { return Response.ok_json("{\"v\":1}") })
+
+    let r = app.handle_ctx(Ctx.test_request("GET", "/data", "", "Origin: https://client.example", ""))
+    assert_eq(builtin.to[i64](r.status), 200)
+    assert_msg(r.header("access-control-allow-origin") == Some("https://client.example"), "reflected origin")
+    assert_msg(r.header("access-control-allow-credentials") == Some("true"), "credentials header")
+    assert_msg(r.header("vary") == Some("Origin"), "Vary: Origin prevents proxy cache poisoning")
+
+    // Existing Vary: Accept-Encoding (e.g. StaticFiles) must NOT suppress Vary: Origin
+    let _ = app.get("/compressed", |_ctx: Ctx| -> Response {
+        return Response.ok_text("gz").with_header("Vary", "Accept-Encoding")
+    })
+    let r_ae = app.handle_ctx(Ctx.test_request("GET", "/compressed", "", "Origin: https://client.example", ""))
+    let vary_ae = r_ae.headers_all("vary")
+    defer vary_ae.drop()
+    assert_eq(vary_ae.len(), 2)
+    assert_msg(vary_ae[0] == "Accept-Encoding" && vary_ae[1] == "Origin", "preserves Accept-Encoding and appends Origin")
+
+    // Existing Vary: Accept-Encoding, Origin must NOT duplicate Vary: Origin
+    let _ = app.get("/already-varied", |_ctx: Ctx| -> Response {
+        return Response.ok_text("ok").with_header("Vary", "Accept-Encoding, Origin")
+    })
+    let r_dup = app.handle_ctx(Ctx.test_request("GET", "/already-varied", "", "Origin: https://client.example", ""))
+    let vary_dup = r_dup.headers_all("vary")
+    defer vary_dup.drop()
+    assert_eq(vary_dup.len(), 1)
+}
+
+@test("Multi-value headers, QueryMap.get_all, and NUL rejection in decode_component")
+fn test_multivalue_headers_and_queries() {
+    let ctx = Ctx.test_request(
+        "GET", "/search", "?tag=rust&tag=kova&tag=a%20b&q=c%2B%2B",
+        "X-Tag: alpha\r\nx-tag: beta\r\nX-TAG: gamma", ""
+    )
+    let hdrs = ctx.headers("x-tag")
+    defer hdrs.drop()
+    assert_eq(hdrs.len(), 3)
+    assert_msg(hdrs[0] == "alpha" && hdrs[1] == "beta" && hdrs[2] == "gamma", "multi-value request headers")
+
+    let tags = ctx.query_all("tag")
+    defer tags.drop()
+    assert_eq(tags.len(), 3)
+    assert_msg(tags[0] == "rust" && tags[1] == "kova" && tags[2] == "a b", "multi-value query params")
+    assert_msg(ctx.query("q") == Some("c++"), "decoded plus")
+
+    // Raw NUL byte in query value is rejected even without '%' or '+'
+    let nul_q = QueryMap.parse("k=abc\x00def")
+    assert_msg(nul_q.get("k") == None, "raw NUL byte rejected in query decode")
+
+    // Response multi-value headers_all
+    let resp = Response.ok_text("ok")
+        .with_header("Set-Cookie", "a=1")
+        .with_header("set-cookie", "b=2")
+    let cookies = resp.headers_all("SET-COOKIE")
+    defer cookies.drop()
+    assert_eq(cookies.len(), 2)
+    assert_msg(cookies[0] == "a=1" && cookies[1] == "b=2", "multi-value response headers")
+}
+
+@test("405 Method Not Allowed aggregates Allow across static and parameterized routes")
+fn test_405_allow_and_per_route_param_names() {
+    let app = Router.new()
+    defer app.destroy()
+    let _ = app.get("/items/:id", |ctx: Ctx| -> Response {
+        return Response.ok_text("get:" + (ctx.param("id") ?? ""))
+    })
+    let _ = app.patch("/items/{itemKey}", |ctx: Ctx| -> Response {
+        return Response.ok_text("patch:" + (ctx.param("itemKey") ?? ""))
+    })
+    let _ = app.post("/items/special", |_ctx: Ctx| -> Response {
+        return Response.ok_text("post-special")
+    })
+
+    let r_get = app.handle_ctx(Ctx.test_request("GET", "/items/42", "", "", ""))
+    assert_msg(r_get.body == "get:42", "GET captures :id")
+
+    let r_patch = app.handle_ctx(Ctx.test_request("PATCH", "/items/99", "", "", ""))
+    assert_msg(r_patch.body == "patch:99", "PATCH captures {itemKey} independently")
+
+    let r_405 = app.handle_ctx(Ctx.test_request("DELETE", "/items/special", "", "", ""))
+    assert_eq(builtin.to[i64](r_405.status), 405)
+    assert_msg(r_405.header("allow") == Some("GET, POST, PATCH"), "Allow merges static + param methods")
+}
+
+@test("Response stays compact (<=256B), discarded StreamAction does not leak, and invalid route patterns are ignored")
+fn test_stream_compactness_and_invalid_patterns() {
+    assert_msg(builtin.size_of[Response]() <= 256, "Response must remain compact (<=256 bytes)")
+
+    let app = Router.new()
+    defer app.destroy()
+    let _ = app.ws("/ws", |_ctx: Ctx, _conn: WsConn| -> void {})
+    let _ = app.sse("/sse", |_ctx: Ctx, _stream: SseStream| -> void {})
+    // Invalid route patterns must not be indexed in static_slots or trie
+    let _ = app.get("/bad/*", |_ctx: Ctx| -> Response { return Response.ok_text("bad") })
+    let _ = app.get("/bad/:", |_ctx: Ctx| -> Response { return Response.ok_text("bad") })
+    let _ = app.get("/bad/../secret", |_ctx: Ctx| -> Response { return Response.ok_text("bad") })
+
+    let ws_hdrs = "Upgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    let mut i = 0
+    while i < 32 {
+        let r_ws = app.handle_ctx(Ctx.test_request("GET", "/ws", "", ws_hdrs, ""))
+        assert_eq(builtin.to[i64](r_ws.status), 101)
+        let r_sse = app.handle_ctx(Ctx.test_request("GET", "/sse", "", "", ""))
+        assert_eq(builtin.to[i64](r_sse.status), 200)
+        i += 1
+    }
+
+    assert_eq(builtin.to[i64](app.handle_ctx(Ctx.test_request("GET", "/bad/*", "", "", "")).status), 404)
+    assert_eq(builtin.to[i64](app.handle_ctx(Ctx.test_request("GET", "/bad/:", "", "", "")).status), 404)
+    assert_eq(builtin.to[i64](app.handle_ctx(Ctx.test_request("GET", "/bad/../secret", "", "", "")).status), 404)
+}
